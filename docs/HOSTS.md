@@ -59,11 +59,11 @@ Windows：`<技能目录>\bin\tc.cmd build ...`。换机器 / 移动仓库后：
 | 宿主 | 读取位置 | 备注 |
 | --- | --- | --- |
 | Claude Code | `~/.claude/skills/` 或 `.claude/skills/` | `allowed-tools` 生效（本技能的 `Read Bash Glob Grep Write Edit` 即按此声明）；`/docker-build` 或自然语言触发 |
-| Codex CLI | `~/.codex/skills/` 或仓库 `.codex/skills/`（也扫 `.agents/skills/`） | 未显式调用前只加载 name/description；额外的 `when_to_use`/`allowed-tools` 字段被忽略，不影响使用 |
+| Codex CLI | `~/.codex/skills/` 或仓库 `.codex/skills/`（也扫 `.agents/skills/`） | 使用 `name` 和 `description` 描述技能及触发场景 |
 | Gemini CLI | `~/.gemini/skills/` 或 `~/.agents/skills/` 别名 | 工作区 `.gemini/skills/` 需 `/trust` 工作区后加载；额外 frontmatter 字段被忽略 |
 | DSH / 通用 agents | `~/.agents/skills/` | 加载完整 SKILL.md；`allowed-tools` 按通用约定 |
 
-额外 frontmatter 字段（`when_to_use`、`allowed-tools`）是可选增强：不支持的宿主会忽略，不会报错。
+触发条件写在 `description` 中，保留 `allowed-tools` 供支持该字段的宿主使用。
 `SKILL.md` 里的命令都是普通 shell 命令，不需要宿主专有工具名；把 `tc` 换成 `<技能目录>/bin/tc` 也能直接跑。
 
 ## 为什么是"薄封装"

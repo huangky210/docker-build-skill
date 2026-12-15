@@ -17,7 +17,7 @@
       <section class="card" id="step-scan">
         <h2><span class="num">1</span> 源码</h2>
         <div class="row">
-          <input id="source" placeholder="代码目录或压缩包路径，例如 /tmp/my-service 或 ./app.tar.gz" />
+          <input id="source" aria-label="源码路径" placeholder="代码目录或压缩包路径，例如 /tmp/my-service 或 ./app.tar.gz" />
           <button id="scan" class="primary">扫描</button>
         </div>
         <div class="row upload-row">
@@ -26,20 +26,28 @@
           </label>
           <span class="hint" id="upload-hint"></span>
         </div>
-        <p class="hint" id="scan-hint">只读扫描，不会构建。</p>
+        <div class="row hidden" id="service-row">
+          <label for="service">构建服务</label>
+          <select id="service"></select>
+        </div>
+        <p class="hint" id="scan-hint" role="status">只读扫描，不会构建。</p>
       </section>
 
       <!-- 第二步：确认/补充 -->
       <section class="card hidden" id="step-confirm">
-        <h2><span class="num">2</span> 确认要确认的内容<span class="badge" id="plan-count"></span></h2>
+        <h2><span class="num">2</span> 确认构建计划<span class="badge" id="plan-count"></span></h2>
         <p class="hint" id="plan-summary"></p>
-        <div class="plan" id="plan-list"></div>
+        <fieldset class="plan" id="plan-list" aria-label="构建参数"></fieldset>
+        <div class="row env-row">
+          <label for="env-file">运行时 env 文件</label>
+          <input id="env-file" placeholder="可选，填本机文件路径，不要粘贴密钥" autocomplete="off" />
+        </div>
         <div class="row actions">
           <button id="revert" class="ghost">还原扫描值</button>
           <span class="spacer"></span>
           <button id="build" class="primary">确认并构建</button>
         </div>
-        <p class="hint" id="blockers"></p>
+        <p class="hint" id="blockers" role="status"></p>
       </section>
 
       <!-- 第三步：构建与结果 -->
@@ -55,7 +63,7 @@
 
         <!-- 失败后停下询问 -->
         <div class="decide hidden" id="decide">
-          <div class="decide-title" id="decide-title"></div>
+          <div class="decide-title" id="decide-title" role="status"></div>
           <div class="decide-actions" id="decide-actions"></div>
           <pre class="tail" id="decide-tail"></pre>
         </div>

@@ -30,7 +30,7 @@ test('SKILL.md：frontmatter 完整、references 链接有效、协议关键词�
   assert.match(front, /^name: docker-build$/m);
   const desc = /^description: (.+)$/m.exec(front)?.[1] || '';
   for (const word of ['镜像', '构建', '确认', '中断']) assert.ok(desc.includes(word), `description 缺触发词：${word}`);
-  assert.match(front, /^when_to_use: /m);
+  assert.doesNotMatch(front, /^when_to_use:/m);
   assert.match(front, /^allowed-tools: Read Bash Glob Grep Write Edit$/m);
   assert.ok(text.split('\n').length <= 250, 'SKILL.md 应保持精简（≤250 行）');
 

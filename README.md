@@ -3,23 +3,20 @@
 [![CI](https://github.com/huangky210/docker-build-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/huangky210/docker-build-skill/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-给一个代码目录或压缩包，**扫描 → 逐项确认/覆盖 → 构建镜像 → 起容器冒烟 → 跑测试**；失败时停下告诉你卡在哪、下一步怎么改。
-可作为 agent 技能装到 **Gemini CLI / Codex CLI / Claude Code / DeepSeek Harness**，也可以直接当 CLI 或本机 Web 页面用。
+把目录或压缩包里的一个服务构建成 Docker 镜像。先查看扫描结果和候选服务，确认后再构建、启动容器、检查 HTTP 或 TCP，并按项目配置运行测试。可按需导出带 SHA-256 的镜像 tar。
 
-- 仓库：<https://github.com/huangky210/docker-build-skill>
-- 技能协议：[skills/docker-build/SKILL.md](skills/docker-build/SKILL.md)
-- 交付/移植说明：[docs/DOCKER-BUILD-SKILL.md](docs/DOCKER-BUILD-SKILL.md) · 宿主差异：[docs/HOSTS.md](docs/HOSTS.md)
+可直接用 CLI、本机 Web，或安装到 Gemini CLI、Codex CLI、Claude Code 和 DeepSeek Harness。查看[技能协议](skills/docker-build/SKILL.md)和[移植说明](docs/DOCKER-BUILD-SKILL.md)。
 
-## 它能做什么
+## 支持范围
 
-- **自动推断**：语言/运行时、基础镜像、装依赖/编译/启动命令、服务端口、健康检查、目标平台、镜像名、测试命令……每一项都标出来源。
-- **所有字段都能人工修改**（防扫描误判）：Web 确认页每行都是输入框（只提交你改过的字段）；CLI 交互可逐项改；非交互用 `--set key=value` 覆盖任意字段。
-- **语言支持多种**：如 `Node.js + Python`；Web 用多选 chips + 可编辑文本。
-- **依赖分前端/后端**：`前端依赖` / `后端依赖包` 两个可折叠面板（点开查看、增删、确认全部）；`Python 依赖`、`系统依赖` 是实际装进镜像的清单，人工改过后以人工清单为准。
-- **健康检查候选全部暴露**：`healthCandidates` 进 JSON / Web / 文档，交互可输候选编号或路径；也可 `--health none` 用 TCP 探活。
-- **失败会交代**：构建失败贴构建日志、冒烟失败贴容器日志、测试失败原样保留，并给出 `nextSteps`；交互/Web 可「给 env 文件重试 / 改健康路径 / 忽略探活继续跑测试 / 无缓存重试 / 结束」。
-- **真实验证**：起容器做健康检查（HTTP 或 TCP 监听确认），再在临时容器里跑测试命令。
-- **Web 界面上传压缩包**：zip/tar/tar.gz/tgz/tar.bz2/tar.xz（≤512MB），展开确认页、实时日志、失败决策、中断。
+| 输入 | 实际行为 |
+| --- | --- |
+| Node.js、Python、Go、静态站点 | 自动生成 Dockerfile。识别 Node 包管理器、Python 清单及 FastAPI 端口。Go 的单测运行在带工具链的 build 阶段，冒烟使用最终镜像 |
+| 项目自有 Dockerfile | 优先采用选中服务的 Dockerfile，保留 `dist` 等构建输入，使用项目忽略规则。Java、Ruby、PHP、Rust、.NET 的验收走这条路径 |
+| 多服务仓库 | 在候选目录中选一个，每次构建一个镜像。共享根依赖的项目应在共同根提供 Dockerfile |
+| 未提供可用模板的其它项目 | 补上自有 Dockerfile，或明确提供 `--base`、`--start` 和需要的安装、编译命令 |
+
+**升级注意**　之前只用 `--json` 自动执行的脚本需要加 `--yes`。只查看计划使用 `--dry-run --json`。同时识别到多个服务时，先选 `--service`。
 
 ## 前置条件
 
@@ -43,7 +40,7 @@ node bin/install-skill.mjs --remove        # 卸载
 # 兼容写法：node bin/install-skill.mjs --skill docker-build [--host ...]
 ```
 
-装好后各宿主目录（内容逐字节一致）：
+重装和卸载校验现有安装记录，仅处理工具管理的文件。额外文件将保留，无法确认归属的同名目录会被拒绝。各宿主目录如下。
 
 ```
 ~/.gemini/skills/docker-build/    # Gemini CLI
@@ -61,21 +58,17 @@ node bin/install-skill.mjs --remove        # 卸载
 ### 装完验证
 
 ```bash
-~/.gemini/skills/docker-build/bin/tc --help | head -3
-~/.gemini/skills/docker-build/bin/tc build examples/hello-api --dry-run --json | head -c 300
+~/.gemini/skills/docker-build/bin/tc --help
+~/.gemini/skills/docker-build/bin/tc build examples/hello-api --dry-run --json
 ```
 
 ## 使用方式
 
 ### 1）在 Gemini CLI / Codex CLI / Claude Code / DSH 里（对话式确认）
 
-在宿主会话里说：
+> 帮我扫描这个仓库，选 services/api，先给我看构建计划。确认后打 linux/arm64 的镜像，跑测试并导出 tar。
 
-> 帮我给 `/path/to/你的项目` 打个镜像，先扫描给我确认
-
-agent 会按 `SKILL.md` 协议执行：`--dry-run --json` 扫描 → 把待确认项/健康候选汇总问你 → 用 `--yes --json` 构建 → 失败时按 `failure-playbook.md` 重试或告诉你下一步。
-**所有字段都可改**（语言、前端/后端依赖、Python/系统依赖、环境变量、命令、端口、平台、镜像名、扫描覆盖等）；**不要向 agent 提供密钥值**（只给变量名，运行时用 env 文件注入）。
-默认**没有**工具自带的交互页面：确认发生在宿主对话里；想要页面见下面 Web 或自己终端跑交互式 CLI。
+多语言识别和前端依赖、后端依赖用于核对。查看 `items[].effect` 区分影响构建、仅记录和当前忽略的字段。使用 `--set key=value` 覆盖计划时同时检查 `notes` 和 `ignoredOverrides`。不要在对话或命令中提供密钥值。
 
 ### 2）CLI（终端交互式）
 
@@ -86,10 +79,19 @@ agent 会按 `SKILL.md` 协议执行：`--dry-run --json` 扫描 → 把待确�
 
 （也可以不装技能：`node bin/toolchain.mjs build ./my-service`；或把 `<技能目录>/bin` 加进 PATH 后直接用 `tc`。）
 
-第一轮问 6 个关键字段（基础镜像/启动命令/端口/健康检查/平台/镜像名）+ `confirm`/`missing`；随后问「还要逐项查看/修改其它字段吗 [y/N]」，选 `y` 可改其余全部字段。
+第一轮询问当前适用的关键字段（基础镜像/启动命令/端口/健康检查/平台/镜像名）+ `confirm`/`missing`；随后问「还要逐项查看/修改其它字段吗 [y/N]」，选 `y` 可核对其它适用字段。
 失败后菜单：给 env 文件重试 / 改健康路径重试 / 忽略探活继续跑测试 / 无缓存重试 / 结束。
 
-### 3）非交互 / agent 协议（`--json` 不交互）
+### 3）非交互和 agent 协议
+
+```sh
+node bin/toolchain.mjs build ./repo --dry-run --json
+node bin/toolchain.mjs build ./repo --service services/api --dry-run --json
+node bin/toolchain.mjs build ./repo --service services/api --yes --json \
+  --platform=linux/arm64 --tag demo-api:1 --health /health --save ./demo-api.tar
+```
+
+扫描 JSON 中的 `ok` 表示扫描成功，`executable` 表示计划无阻塞项。检查 `services`、`needsService`、`blockers` 和 `healthCandidates`。`--service .` 选择根服务。下列示例使用已安装的启动器。
 
 ```bash
 TC=~/.gemini/skills/docker-build/bin/tc
@@ -103,7 +105,9 @@ $TC build ./my-service --yes --json --set stackLabel="Node.js + Python" \
     --set pythonPackages=fastapi,uvicorn --set systemPackages=curl,jq
 ```
 
-- 退出码：`0` 成功；`2` 缺必填（`NEED_INPUT`）；`3` 构建/冒烟/测试失败；`1` 参数/路径错误；`130` 中断。
+- 退出码 `0` 表示请求执行成功，`2` 表示未确认执行、未选服务或缺必填项（`NEED_INPUT`），`3` 表示构建、冒烟、测试、导出或清理失败，`1` 表示参数或环境异常，`130` 表示中断。
+- 运行时配置建议放在源码目录外。临时上下文排除显式指定的 env 文件和各层 `.env`、`*.env`、`.env.*`，包括同名模式的模板。其它名称的独立副本仍需自行排除。冒烟容器端口仅发布到 `127.0.0.1`。
+- `--save` 在目标目录暂存 tar，Docker 导出成功且文件非空后计算 `export.sha256`，再替换目标文件。失败时 `failedAt=export`，保留本地镜像。若同时指定 `--rm`，仅导出成功后移除标签，清理失败返回 `failedAt=cleanup`。通过 `export` 与 `cleanup` 分别核对结果。
 - 常用参数：`--base --start --port --health --platform --tag`（关键字段）、`--install --compile --test --env`、`--languages --frontend-deps --backend-packages --python-packages --system-packages`、`--save f.tar`、`--rm`、`--skip-smoke`、`--no-cache`。
 - 详细字段/JSON 契约/失败重跑表见 [skills/docker-build/SKILL.md](skills/docker-build/SKILL.md) 与 [references/failure-playbook.md](skills/docker-build/references/failure-playbook.md)。
 
@@ -114,12 +118,9 @@ $TC build ./my-service --yes --json --set stackLabel="Node.js + Python" \
 node bin/toolchain.mjs build-serve --port 4830          # 不装技能也能起
 ```
 
-浏览器打开地址：填本机路径或**上传压缩包** → 分组确认页（**所有字段可改**、**语言多选**、**依赖「前端依赖 / 后端依赖」可折叠面板**、健康候选点选、平台下拉、改源码重扫）→ 实时构建日志 → 失败决策 / 中断。
-页面只监听 `127.0.0.1`；不会自动打开浏览器；远程机器用 SSH 隧道（`ssh -L 4820:127.0.0.1:4820 user@host`）。
+在本机打开返回的地址，填写源码目录或上传压缩包（上限 512 MiB），选择要构建的服务。展开折叠的前端依赖和后端依赖面板即可核对清单。补填缺失字段后按钮会重新校验，换源码需要重新扫描和确认。可填写运行时 env 文件路径。
 
-![Web 确认页：全字段可改、语言多选、前后端依赖折叠](docs/build-web-groups-2026-12-14.png)
-
-![Web 失败决策](docs/build-web-2026-12-14.png)
+同一时刻只接受一个构建，构建或清理中返回 HTTP 409。失败时可保持参数重试、单独无缓存重试、修改健康检查或补充环境文件。取消后等待清理完成。上传包在失败后可供重试，结束、成功或取消后释放。页面监听 `127.0.0.1`，请勿公开暴露该服务。
 
 ### 示例
 
@@ -132,21 +133,16 @@ node bin/toolchain.mjs build examples/hello-api --yes --platform linux/arm64 --t
 
 ## 测试与审计
 
-```bash
-node --test tests/*.test.mjs       # 83 项；无 Docker 时真实构建用例会自动跳过
-node bin/install-skill.mjs         # 审计前先装到本机宿主（审计会检查四宿主内容一致）
-node scripts/audit-skill.mjs       # 41 项：结构/元数据/触发/安装/交互契约/错误处理/文档/可移植性
+```sh
+npm test
+npm run test:images
+TC_REPORT=acceptance.json npm run test:images:all
+node scripts/audit-skill.mjs
 ```
 
-**CI（GitHub Actions）**：`.github/workflows/ci.yml`
-
-- `Tests & audit (Ubuntu, Node 22)`：预拉 `node:22-alpine` → 全量 83 项测试（真实构建/冒烟/测试）→ 安装四宿主 + 41 项审计 → CLI 冒烟。
-- `Portability (ubuntu / macos / windows, Node 22)`：创建宿主目录 → 安装技能 → 审计 → 技能打包与可移植性测试（无需 Docker）；验证 Windows `tc.cmd`/路径注入与 macOS/Linux 的 Node 启动器。
-
-- `tests/imagebuild*.test.mjs`：扫描、计划、分组、Dockerfile 生成、真实构建/冒烟/测试、失败决策、交互式伪 TTY、多语言/依赖分层/全字段覆盖、TCP 探活、真实样例。
-- `tests/build-web.test.mjs`：Web API（计划/构建/失败重试/上传/中断）与页面静态检查。
-- `tests/skill-packaging.test.mjs` / `tests/skill-portability.test.mjs`：技能打包/审计、四宿主安装与逐字节一致、Node 启动器解析顺序、文档链接与平台说明。
-- 真实构建用例覆盖 Node / Python / Go / 静态站点 / 已有 Dockerfile / 压缩包；需要本机 Docker 与可用基础镜像。
+- `npm test` 运行回归套件。Docker 不可用时部分用例会跳过。审计会检查本机的安装内容，使用隔离目录的做法见[交付说明](docs/DOCKER-BUILD-SKILL.md)。
+- `test:images` 和 `test:images:all` 强制使用真实 Docker，逐个验证容器测试、导出、删除标签、回载、镜像 ID、架构和业务接口。另有一例故意让 Go 测试失败，确认不会交付。详见[验收说明](tests/acceptance/README.md)。
+- GitHub Actions 在 Ubuntu 上运行回归、审计和核心镜像验收。手动触发工作流会加入五个自带 Dockerfile 的语言项目，以及 pnpm、Yarn、Flask 和 Node.js 加 Python 四个变体。Ubuntu、macOS、Windows 另跑安装和可移植性测试。
 
 ## 仓库结构
 
@@ -165,10 +161,10 @@ LICENSE                  MIT 许可证
 
 ## 已知边界（摘要）
 
-- 自动生成 Dockerfile 只覆盖 Node / Python / Go / 静态站点；其它生态只识别并提示（可用已有 Dockerfile 或 `--base`/`--start`）。
+- 自动生成 Dockerfile 只覆盖 Node / Python / Go / 静态站点；其它生态可检测并提示手工配置（可用已有 Dockerfile 或 `--base`/`--start`）。
 - 跨发行版系统包只翻译常见包名（apt↔apk），其余写入 Dockerfile 注释；小众包请换同族 `--base` 或自带 Dockerfile。
 - 不支持 compose/K8s 多服务编排；测试步骤不等同完整 CI；Web 为单机工具（无鉴权、任务表在内存、上传 2 小时过期）。
-- 扫描是静态启发式（不执行代码）；未解析项会在 `coverage`/`notes` 里列出，所有字段可人工修正。
+- 扫描是静态启发式（不执行代码）；未解析项会在 `coverage`/`notes` 里列出，可覆盖项以计划返回的效果标记为准。
 - `--env-file` 是兼容别名：Node 20+ 会先校验该路径，建议统一用 `--runtime-env-file`。
 - 完整清单见 [docs/DOCKER-BUILD-SKILL.md](docs/DOCKER-BUILD-SKILL.md) 第 7 节。
 

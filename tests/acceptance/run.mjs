@@ -1,0 +1,145 @@
+#!/usr/bin/env node
+// Explicit opt-in Docker acceptance suite. No shared tags, no registry push, no global prune.
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { mkdtemp, mkdir, writeFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { setTimeout as sleep } from 'node:timers/promises';
+import assert from 'node:assert/strict';
+import { core, variants } from './fixtures.mjs';
+import { extended } from './extended.mjs';
+
+const cli = fileURLToPath(new URL('../../bin/toolchain.mjs', import.meta.url));
+const invoke = promisify(execFile);
+async function exec(command, args, timeout = 180000) {
+  return (await invoke(command, args, { timeout, maxBuffer: 8 * 1024 * 1024 })).stdout.trim();
+}
+const docker = (...args) => exec('docker', args);
+const startedAt = new Date().toISOString();
+const platform = process.env.TC_TEST_PLATFORM || await docker('version','--format','{{.Server.Os}}/{{.Server.Arch}}');
+const all = { ...core, ...extended, ...variants };
+const requested = process.argv.slice(2);
+const groups = {
+  '--all': Object.keys(all),
+  '--extended': Object.keys(extended),
+  '--variants': Object.keys(variants),
+};
+const names = requested.length
+  ? requested.flatMap((name) => Object.hasOwn(groups, name) ? groups[name] : [name])
+  : Object.keys(core);
+for (const name of names) if (!Object.hasOwn(all,name)) throw new Error('Unknown acceptance case: ' + name);
+const engine = await docker('version','--format','{{.Server.Version}}');
+const trace = [];
+async function runCli(args, code = 0) {
+  try {
+    const { stdout } = await invoke(process.execPath, [cli, ...args], { maxBuffer: 8 * 1024 * 1024, timeout: 900000 });
+    assert.equal(code, 0, 'expected failure');
+    return JSON.parse(stdout);
+  } catch (error) {
+    if (code && error.code === code) return JSON.parse(error.stdout);
+    throw new Error((error.stderr || error.message).slice(-2200));
+  }
+}
+
+async function verify(name, data) {
+  const { files, answer, port, health, negative, args = [] } = data;
+  const dir = await mkdtemp(path.join(tmpdir(), 'tc-accept-'));
+  const id = 'tc-verify-' + name + '-' + randomUUID();
+  const tag = id + ':1';
+  const src = path.join(dir,'src');
+  const archive = path.join(dir,'image.tar');
+  const start = Date.now();
+  let launched = false;
+  try {
+    for (const [file, content] of Object.entries(files)) {
+      const target = path.join(src, file);
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, typeof content === 'string' ? content : JSON.stringify(content));
+    }
+    let source = src;
+    if (data.archive) {
+      source = path.join(dir,'sources.tar.gz');
+      await exec('tar',['-czf',source,'-C',dir,'src']);
+      const pending = await runCli(['build',source,'--dry-run','--json']);
+      assert.deepEqual(pending.services,['api','web']);
+      assert.equal(pending.needsService,true);
+    }
+    const common = ['build',source,'--json','--tag',tag,'--platform',platform,...args];
+    const plan = await runCli([...common,'--dry-run']);
+    assert.equal(plan.needsService,false);
+    assert.equal(plan.executable,true,JSON.stringify(plan.blockers));
+    if (data.language) assert.ok(plan.languages.includes(data.language), JSON.stringify(plan.languages));
+    if (data.archive) assert.equal(plan.service, 'api');
+    assert.equal(plan.hasDockerfile,Boolean(files[(data.archive ? 'api/' : '')+'Dockerfile']));
+    assert.equal(plan.items.find((i) => i.key === 'port').value,port);
+    assert.equal(plan.items.find((i) => i.key === 'healthPath').value,health);
+    const result = await runCli([...common,'--yes','--save',archive,'--rm'], negative ? 3 : 0);
+    assert.equal(result.smoke?.ok,true);
+    assert.equal(result.smoke.target,health);
+    assert.match(result.smoke.detail,/HTTP 200/);
+    assert.equal(result.test?.stage, plan.stack === 'go' && !plan.hasDockerfile ? 'build' : 'runtime');
+    const record = { name, platform, baseImage: plan.items.find((item) => item.key === 'baseImage').value,
+      stack: plan.stack, languages: plan.languages, dockerfile: plan.hasDockerfile, service: plan.service,
+      imageId: result.imageId, sizeBytes: result.sizeBytes, port, health, smoke: result.smoke.detail,
+      testStage: result.test.stage, command: result.test.command, testExit: result.test.code,
+      testOutput: result.test.tail.trim().slice(-400) };
+    if (negative) {
+      assert.equal(result.failedAt,'test');
+      assert.equal(result.ok,false);
+      assert.ok(result.test.code > 0 && result.test.tail.includes(negative));
+      await assert.rejects(stat(archive), { code: 'ENOENT' });
+      assert.equal(await docker('image','inspect','--format','{{.Id}}',tag), result.imageId);
+      return { ...record, expectedFailure: result.failedAt, exported: false, preservedTag: true, elapsedMs: Date.now() - start };
+    }
+    assert.equal(result.test.code,0);
+    assert.ok(result.ok && result.export.ok && result.cleanup.ok);
+    assert.equal(result.export.sizeBytes,(await stat(archive)).size);
+    const hash = createHash('sha256');
+    for await (const chunk of createReadStream(archive)) hash.update(chunk);
+    const sha256 = hash.digest('hex');
+    assert.equal(result.export.sha256,sha256);
+    await assert.rejects(docker('image','inspect',tag), /No such (image|object)|not found/i);
+    await docker('load','--input',archive);
+    const restored = await docker('image','inspect','--format','{{.Id}}|{{.Os}}/{{.Architecture}}',tag);
+    assert.equal(restored,result.imageId + '|' + platform);
+    await docker('run','--pull=never','--platform',platform,'--name',id,'-d','-p','127.0.0.1::'+port,tag);
+    launched = true;
+    const mapping = await docker('port',id,port+'/tcp');
+    assert.match(mapping,/^127\.0\.0\.1:\d+$/);
+    let observed = '';
+    for (let attempt = 0; attempt < 80; attempt++) {
+      try {
+        const response = await fetch('http://'+mapping+'/answer', { signal: AbortSignal.timeout(2000) });
+        const text = await response.text();
+        observed = [response.status,text.trim()];
+        break;
+      } catch { await sleep(250); }
+    }
+    assert.deepEqual(observed,[200,answer]);
+    return { ...record, tarBytes: result.export.sizeBytes, sha256, restored: true, sameImage: true,
+      request: 'GET /answer', response: observed, elapsedMs: Date.now() - start };
+  } finally {
+    if (launched) await docker('rm','-f',id);
+    if (await docker('image','ls','--quiet','--filter','reference='+tag)) await docker('image','rm',tag);
+    await rm(dir,{recursive:true,force:true});
+  }
+}
+for (const name of new Set(names)) {
+  try {
+    const result = await verify(name, all[name]);
+    trace.push({ ok: true, ...result });
+    console.log('PASS',name, result.smoke, result.testStage, result.expectedFailure ? 'negative control' : 'save/load + HTTP 200');
+  } catch (error) {
+    trace.push({ ok: false, name, error: error.message });
+    console.error('FAIL',name,error.message);
+    process.exitCode = 1;
+  }
+  if (process.env.TC_REPORT) {
+    const report = { startedAt, updatedAt: new Date().toISOString(), node: process.version, engine, platform, cases: trace };
+    await writeFile(process.env.TC_REPORT, JSON.stringify(report, null, 2) + '\n');
+  }
+}

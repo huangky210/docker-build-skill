@@ -5,6 +5,8 @@
 //   ok       已确定（扫描可信 或 用户明确给了）
 //   confirm  有推测值，需要人点头（会显示来源，让人判断）
 //   missing  必填但推不出来，必须人给
+import { baseFamily, systemPackageNote } from './dockerfile.mjs';
+
 export const PLATFORMS = ['linux/amd64', 'linux/arm64'];
 
 /**
@@ -57,8 +59,15 @@ export const FIELDS = [
 const LIST_FIELDS = new Set(['envNames', 'pythonPackages', 'systemPackages', 'frontendDeps', 'backendPackages']);
 
 /** 列表字段：数组或逗号/空白分隔字符串 → 去重数组。 */
-function toList(value) {
-  const items = Array.isArray(value) ? value : String(value ?? '').split(/[,，\s]+/);
+function toList(value, key) {
+  // 保留 Python 包的 extras 与复合版本限制，例如 uvicorn[standard],requests>=2,<3。
+  let items = value;
+  if (!Array.isArray(items)) {
+    const text = String(value ?? '');
+    items = key === 'pythonPackages'
+      ? text.replace(/,\s+(?=[<>=!~])/g, ',').split(/[,，](?![^\[\]\s]*\]|[<>=!~])|\s+/)
+      : text.split(/[,，\s]+/);
+  }
   return [...new Set(items.map((item) => String(item).trim()).filter(Boolean))];
 }
 
@@ -68,8 +77,23 @@ export function normalizeLanguages(value) {
   return [...new Set(String(value ?? '').split(/[,，+、]+/).map((item) => item.trim()).filter(Boolean))];
 }
 
-/** 静态站点不需要启动命令。 */
-const NOT_REQUIRED_FOR = new Set(['static', 'dockerfile']);
+const RECORD_FIELDS = new Set(['stackLabel', 'scanCoverage', 'envNames', 'frontendDeps', 'backendPackages', 'backendDeps']);
+const IMAGE_FIELDS = new Set(['baseImage', 'buildCommand', 'installCommand', 'startCommand', 'systemPackages', 'pythonPackages']);
+
+function effectOf(key, scan, edited, base) {
+  if (RECORD_FIELDS.has(key)) return 'record';
+  if (scan.hasDockerfile && IMAGE_FIELDS.has(key)) return 'ignored';
+  if (key === 'systemPackages' && base && baseFamily(base) === 'unknown') return 'ignored';
+  if (key === 'pythonPackages' && !['python', 'node'].includes(scan.stack)) return 'ignored';
+  if (key === 'installCommand' && scan.stack === 'python' && edited.has('pythonPackages')) return 'ignored';
+  return 'build';
+}
+
+function parsePort(value) {
+  if (!['number', 'string'].includes(typeof value)) return String(value);
+  const text = String(value).trim();
+  return /^\d{1,5}$/.test(text) ? Number(text) : text;
+}
 
 /**
  * 把扫描结果 + 用户覆盖合成一份可执行计划。
@@ -78,11 +102,9 @@ const NOT_REQUIRED_FOR = new Set(['static', 'dockerfile']);
  * @param {object} args.overrides 用户显式给的值（优先级最高）
  */
 export function buildPlan({ scan, overrides = {}, sourceLabel }) {
-  const values = {};
   const fields = {};
 
   const put = (key, value, source, confidence) => {
-    values[key] = value;
     fields[key] = { value, source, confidence };
   };
 
@@ -105,48 +127,68 @@ export function buildPlan({ scan, overrides = {}, sourceLabel }) {
   const known = new Set(FIELDS.map((def) => def.key));
   const edited = new Set();
   for (const [key, value] of Object.entries(overrides)) {
-    // 健康检查允许显式清空（空串/null = 改用 TCP 探活）；其它字段空值视为「没覆盖」
+    // 健康检查允许显式清空（空串/null = 改用 TCP 探活），显式空端口要报错。
     if (!known.has(key)) continue;
     if (key === 'healthPath' && (value === '' || value === null)) { put('healthPath', null, '明确清空：用 TCP 探活', 'high'); edited.add(key); continue; }
     // 列表字段允许显式清空（空串/空数组 = 清空清单）
     if (LIST_FIELDS.has(key) && (value === '' || value === null || (Array.isArray(value) && value.length === 0))) {
       put(key, [], '命令行指定：清空', 'high'); edited.add(key); continue;
     }
-    if (value === undefined || value === null || value === '') continue;
+    if (value === undefined || value === null || (value === '' && key !== 'port')) continue;
     edited.add(key);
-    if (key === 'port') { put('port', Number(value), '命令行指定', 'high'); continue; }
+    if (key === 'port') { put('port', parsePort(value), '命令行指定', 'high'); continue; }
     if (key === 'stackLabel') { const langs = normalizeLanguages(value); put('stackLabel', langs.join(' + '), '命令行指定', 'high'); continue; }
-    if (LIST_FIELDS.has(key)) { put(key, toList(value), '命令行指定', 'high'); continue; }
+    if (LIST_FIELDS.has(key)) { put(key, toList(value, key), '命令行指定', 'high'); continue; }
     if (key === 'healthPath' && String(value).toLowerCase() === 'none') { put('healthPath', null, '命令行指定：用 TCP 探活', 'high'); continue; }
     put(key, String(value), '命令行指定', 'high');
+  }
+
+  if (scan.pythonServer && !edited.has('startCommand')) {
+    fields.startCommand.value = `${scan.pythonServer} --port ${fields.port.value}`;
   }
 
   // 逐字段定状态
   const items = FIELDS.map((def) => {
     const current = fields[def.key] || { value: null, source: '未提供', confidence: 'low' };
-    let required = def.required;
-    if (def.key === 'startCommand' && NOT_REQUIRED_FOR.has(scan.stack)) required = false;
+    const effect = effectOf(def.key, scan, edited, fields.baseImage?.value);
+    let required = def.required || (def.key === 'installCommand' && scan.needsInstall);
+    if (def.key === 'startCommand' && scan.stack === 'static') required = false;
+    if (effect === 'ignored' || scan.needsService) required = false;
     // 列表型字段（环境变量、依赖清单）：空数组等于「没有」，不该算需确认
     const hasValue = Array.isArray(current.value)
       ? current.value.length > 0
-      : (current.value !== null && current.value !== undefined && current.value !== '');
+      : (current.value !== null && current.value !== undefined && String(current.value).trim() !== '');
     let status;
     if (!hasValue) status = required ? 'missing' : 'skip';
     else if (current.confidence === 'high') status = 'ok';
     else status = 'confirm';
     const groupLabel = GROUPS.find((group) => group.id === def.group)?.label || '';
-    return { ...def, groupLabel, required, overridable: Boolean(def.overridable), ...current, status };
+    return { ...def, groupLabel, required: Boolean(required), effect, overridable: Boolean(def.overridable), ...current, status };
   });
 
-  // 源码里有 Dockerfile 时，构建完全按它来；这几个参数改了也不会生效。
-  // 静默忽略会让人以为改过了，所以显式记下来，由 CLI/Web 提示。
-  const ignoredOverrides = scan.hasDockerfile
-    ? Object.keys(overrides).filter((key) => ['baseImage', 'installCommand', 'buildCommand', 'startCommand'].includes(key) && overrides[key])
-    : [];
+  const ignoredOverrides = [...edited].filter((key) => items.some((item) => item.key === key && item.effect === 'ignored'));
   const notes = [...(scan.notes || [])];
   if (ignoredOverrides.length) {
-    const labels = { baseImage: '--base', installCommand: '--install', buildCommand: '--compile', startCommand: '--start' };
-    notes.push(`源码里有 Dockerfile，构建按它执行：${ignoredOverrides.map((key) => labels[key]).join('、')} 不会生效（要改就改 Dockerfile，或删掉它让工具生成）`);
+    const labels = { baseImage: '--base', installCommand: '--install', buildCommand: '--compile', startCommand: '--start',
+      systemPackages: '--system-packages', pythonPackages: '--python-packages' };
+    const why = scan.hasDockerfile ? '源码里有 Dockerfile，构建按它执行'
+      : [
+          ignoredOverrides.includes('installCommand') && '--python-packages 优先于安装命令',
+          ignoredOverrides.includes('pythonPackages') && '当前模板不安装 Python 包',
+          ignoredOverrides.includes('systemPackages') && '无法推断基础镜像的系统包管理器',
+        ].filter(Boolean).join('，');
+    notes.push(`${why}，${ignoredOverrides.map((key) => labels[key]).join('、')} 不会生效。`);
+  }
+  if (scan.needsInstall && !edited.has('installCommand') && !edited.has('pythonPackages')) {
+    notes.push('无法从 Python 清单确定安装方式，请通过 --install 提供安装命令，或用 --python-packages 指定依赖。');
+  }
+  if (edited.has('port') && scan.hasDockerfile) {
+    notes.push('--port 用于映射和探活，请确认自有 Dockerfile 启动的服务实际监听此端口。');
+  } else if (edited.has('port') && edited.has('startCommand')) {
+    const explicit = /\s--port[= ]+(\d+)\b/.exec(fields.startCommand.value)?.[1];
+    if (explicit && Number(explicit) !== fields.port.value) {
+      notes.push('手工启动命令中的端口与 --port 不一致，请核对。工具会保留手工启动命令。');
+    }
   }
 
   // 按分组归拢（只影响组织与顺序）
@@ -155,8 +197,12 @@ export function buildPlan({ scan, overrides = {}, sourceLabel }) {
     items: items.filter((item) => item.group === group.id),
   })).filter((group) => group.items.length > 0);
 
-  return {
+  const plan = {
     sourceDir: scan.sourceDir,
+    service: scan.needsService ? null : scan.service || scan.stackRoot || '.',
+    services: scan.services || [scan.stackRoot || '.'],
+    needsService: Boolean(scan.needsService),
+    excludeDirs: scan.excludeDirs || [],
     stack: scan.stack,
     hasDockerfile: scan.hasDockerfile,
     ignoredOverrides,
@@ -176,35 +222,63 @@ export function buildPlan({ scan, overrides = {}, sourceLabel }) {
     stackRoot: scan.stackRoot || '',
     systemByManager: scan.analysis?.dependencies?.system?.byManager || null,
     pythonManifests: scan.analysis?.dependencies?.python?.manifests || [],
+    pythonLocks: scan.analysis?.lockfiles || [],
+    pythonServer: scan.pythonServer,
+    pythonNeedsSource: Boolean(scan.analysis?.dependencies?.python?.needsSource),
+    nodeNeedsSource: Boolean(scan.analysis?.dependencies?.node?.needsSource),
+    goNeedsSource: Boolean(scan.analysis?.dependencies?.go?.needsSource),
     notes,
     // 需要人处理的问题
     questions: items.filter((item) => item.status === 'confirm' || item.status === 'missing'),
     blockers: items.filter((item) => item.status === 'missing'),
     value(key) { const found = items.find((item) => item.key === key); return found ? found.value : null; },
   };
+  if (!plan.hasDockerfile && !plan.needsService && plan.value('baseImage')) {
+    const skipped = systemPackageNote(plan);
+    if (skipped) notes.push(skipped);
+  }
+  return plan;
 }
 
-/** 计划能不能直接执行。 */
-export function validatePlan(plan) {
+/** 预览可允许待选择的服务和缺失字段，格式错误在预览和构建时都要拦截。 */
+export function validatePlan(plan, { allowMissing = false } = {}) {
   const errors = [];
-  for (const item of plan.blockers) errors.push(`${item.label}：没有值，必须提供`);
+  if (!allowMissing) {
+    if (plan.needsService) errors.push(`检测到多个服务，请用 --service 选择目录（${plan.services.join('、')}）`);
+    for (const item of plan.blockers) errors.push(`${item.label}：没有值，必须提供`);
+  }
   const port = plan.value('port');
-  if (port !== null && !(Number.isInteger(Number(port)) && Number(port) > 0 && Number(port) < 65536)) {
+  if (port !== null && !(Number.isInteger(port) && port > 0 && port < 65536)) {
     errors.push(`服务端口不合法：${port}`);
   }
   const platform = plan.value('platform');
   if (platform && !PLATFORMS.includes(platform)) errors.push(`目标平台只能是 ${PLATFORMS.join(' / ')}`);
   const tag = plan.value('tag');
-  if (tag && !/^[a-z0-9][a-z0-9._/-]*(:[a-zA-Z0-9._-]+)?$/.test(String(tag))) errors.push(`镜像名不合法：${tag}`);
-  if (plan.stack === 'unknown' && !plan.hasDockerfile) errors.push('没能识别语言栈，也没有 Dockerfile：请用 --base 和 --start 指定');
+  if (tag && !validTag(tag)) errors.push(`镜像名不合法：${tag}`);
+  const base = plan.value('baseImage');
+  if (base && !plan.hasDockerfile && (/^[-#]|[\s\0]/.test(base))) errors.push('基础镜像不合法，请提供单个镜像引用');
+  const health = plan.value('healthPath');
+  if (health && (!/^\/(?!\/)/.test(health) || /[\s\\\x00-\x1f\x7f#]/.test(health))) {
+    errors.push('健康检查路径不合法，请以单个 / 开头，不能包含空白、反斜杠、片段或控制字符');
+  }
   return errors;
 }
 
+function validTag(value) {
+  const match = /^([^:]+(?::\d+\/[^:]+)?)(?::[\w][\w.-]{0,127})?$/.exec(value);
+  if (!match || match[1].length > 255) return false;
+  const parts = match[1].split('/');
+  if (parts[0].includes(':')) {
+    const [host, port] = parts.shift().split(':');
+    if (!/^[a-z0-9][a-z0-9.-]*$/.test(host) || Number(port) < 1 || Number(port) > 65535) return false;
+  }
+  return parts.every((part) => /^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$/.test(part));
+}
+
 const MARK = { ok: '✓', confirm: '?', missing: '✗', skip: '·' };
-const LIST_KEYS = new Set(['envNames', 'pythonPackages', 'systemPackages', 'frontendDeps', 'backendPackages']);
 
 function displayValue(item) {
-  if (LIST_KEYS.has(item.key)) {
+  if (LIST_FIELDS.has(item.key)) {
     const list = item.value || [];
     if (!list.length) return '（无）';
     // 列表类只列前几个，其余给数量，避免一屏文字
@@ -218,6 +292,8 @@ export function renderPlan(plan, { color = false } = {}) {
   const paint = (fn, text) => (color ? fn(text) : text);
   const lines = [];
   lines.push(`源码：${plan.value('source')}`);
+  if (plan.needsService) return [...lines, `请选择服务（--service）：${plan.services.join('、')}`].join('\n');
+  if (plan.stackRoot || plan.services?.length > 1) lines.push(`服务目录：${plan.service}`);
   const stackLabel = plan.items.find((item) => item.key === 'stackLabel')?.value || plan.stack;
   lines.push(`类型：${stackLabel}${plan.hasDockerfile ? '（有 Dockerfile，直接用它）' : ''}`);
   lines.push('');
@@ -233,7 +309,8 @@ export function renderPlan(plan, { color = false } = {}) {
       const mark = MARK[item.status];
       const value = displayValue(item);
       const why = item.status === 'ok' ? '' : paint((t) => `\u001b[33m${t}\u001b[0m`, `  ← ${item.source}`);
-      lines.push(`  ${mark} ${item.label.padEnd(width)}  ${value}${why}`);
+      const effect = item.effect === 'record' ? '（仅记录）' : item.effect === 'ignored' ? '（覆盖无效）' : '';
+      lines.push(`  ${mark} ${item.label.padEnd(width)}  ${value}${why}${effect}`);
       if (item.key === 'healthPath' && (plan.healthCandidates || []).length > 1) {
         const list = plan.healthCandidates.map((candidate, index) => `${index + 1}) ${candidate.path}`).join('  ');
         lines.push(`  ${' '.repeat(width + 4)}候选：${list}`);
@@ -260,9 +337,9 @@ export function applyAnswers(plan, answers) {
     const item = plan.items.find((entry) => entry.key === key);
     if (!item) continue;
     if (value === '' || value === null || value === undefined) continue;
-    if (key === 'port') item.value = Number(value);
+    if (key === 'port') item.value = parsePort(value);
     else if (key === 'stackLabel') item.value = normalizeLanguages(value).join(' + ');
-    else if (LIST_FIELDS.has(key)) item.value = toList(value);
+    else if (LIST_FIELDS.has(key)) item.value = toList(value, key);
     else if (key === 'healthPath' && String(value).toLowerCase() === 'none') item.value = null;
     else item.value = value;
     item.status = 'ok';
@@ -276,5 +353,8 @@ export function applyAnswers(plan, answers) {
   for (const key of Object.keys(answers)) if (!plan.edited.includes(key)) plan.edited.push(key);
   plan.systemEdited = plan.edited.includes('systemPackages');
   plan.pythonEdited = plan.edited.includes('pythonPackages');
+  if (plan.pythonServer && !plan.edited.includes('startCommand')) {
+    plan.items.find((item) => item.key === 'startCommand').value = `${plan.pythonServer} --port ${plan.value('port')}`;
+  }
   return plan;
 }

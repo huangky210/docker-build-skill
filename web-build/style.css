@@ -77,3 +77,23 @@ select { flex: 1; min-width: 0; height: 34px; padding: 4px 10px; border-radius: 
 .toast { position: fixed; right: 20px; bottom: 20px; padding: 10px 14px; border-radius: 8px; background: #21262d; border: 1px solid var(--line); font-size: 12.5px; }
 .toast.ok { border-color: rgba(63,185,80,.5); color: var(--green); }
 .toast.bad { border-color: rgba(248,81,73,.5); color: var(--red); }
+#service-row, .env-row { margin-top: 14px; }
+#service-row label, .env-row label { font-size: 13px; font-weight: 500; }
+#plan-list { min-width: 0; margin: 0; padding: 0; border: 0; }
+#plan-summary { margin: 0 0 12px; }
+.plan-value input, .plan-value select { width: 100%; }
+.plan input:disabled, .plan select:disabled { opacity: .7; }
+.plan input[aria-invalid="true"] { border-color: var(--red); }
+main > *, .plan-group, .dep-panel, .plan-row, .plan-value, .log-wrap { min-width: 0; }
+.card, .hint, .log, .tail { overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .topbar, .card h2 { flex-wrap: wrap; }
+  main { padding: 10px 8px 36px; }
+  .card { padding: 12px; }
+  .plan-row { grid-template-columns: minmax(0, 1fr) auto; gap: 5px; }
+  .plan-value, .plan-source { grid-column: 1 / -1; }
+  .plan-status { grid-area: 1 / 2; }
+  .row.actions { flex-wrap: wrap; }
+  .upload-label input[type=file] { max-width: 100%; }
+  .env-row { display: grid; }
+}

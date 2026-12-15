@@ -67,8 +67,34 @@ jobs:
 
       - name: CLI smoke
         run: |
-          node bin/toolchain.mjs --help | head -3
-          node bin/toolchain.mjs build examples/hello-api --dry-run --json | head -c 300
+          node bin/toolchain.mjs --help
+          node bin/toolchain.mjs build examples/hello-api --dry-run --json > /tmp/plan.json
+          node -e "require('node:assert/strict').equal(require('/tmp/plan.json').executable, true)"
+
+  images:
+    name: Docker build, test, save and reload
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Core templates and project Dockerfiles
+        env:
+          TC_REPORT: acceptance.json
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            npm run test:images:all
+          else
+            npm run test:images
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: docker-acceptance
+          path: acceptance.json
+          if-no-files-found: warn
 
   portability:
     name: Portability (${{ matrix.os }}, Node 22)

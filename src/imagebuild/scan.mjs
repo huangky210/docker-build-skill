@@ -7,9 +7,9 @@
 //   - 覆盖报告（扫了多少、识别了什么、没解析什么、有哪些局限）
 import path from 'node:path';
 import { readFile, stat } from 'node:fs/promises';
-import { exists } from '../lib/fs.mjs';
-import { readJson, readJson as readJsonSafe } from '../lib/fs.mjs';
-import { analyzeProject } from './analyze.mjs';
+import { exists, readJson } from '../lib/fs.mjs';
+import { analyzeProject, inventory } from './analyze.mjs';
+import { pythonInstallCommand } from './python.mjs';
 
 const fact = (value, source, confidence = 'high') => ({ value, source, confidence });
 
@@ -18,15 +18,86 @@ async function existsAny(dir, names) {
   return null;
 }
 
-function dockerfileFrom(text) {
-  const args = new Map();
-  for (const line of String(text).split(/\r?\n/)) {
-    const arg = /^\s*ARG\s+([A-Z0-9_]+)\s*=\s*(.+?)\s*$/i.exec(line);
-    if (arg) args.set(arg[1], arg[2].replace(/^["']|["']$/g, ''));
-    const from = /^\s*FROM\s+(\S+)/i.exec(line);
-    if (from) return from[1].replace(/\$\{([A-Z0-9_]+)\}/gi, (match, name) => args.get(name) ?? match);
+const PYTHON_ENTRIES = ['main.py', 'app.py', 'server.py', 'manage.py', 'api.py', 'app/main.py', 'src/main.py'];
+const PYTHON_APP = /^([A-Za-z_]\w*)\s*(?::[^=\n]+)?=\s*(?:fastapi\.|flask\.)?(FastAPI|Flask)\s*\(/m;
+const asPosix = (name) => name.split(path.sep).join('/');
+const relativeDir = (root, file) => path.posix.dirname(asPosix(path.relative(root, file)));
+
+async function pythonEntry(dir, excludeDirs = []) {
+  let fallback;
+  for (const file of PYTHON_ENTRIES) {
+    if (excludeDirs.some((excluded) => file.startsWith(excluded + '/'))) continue;
+    const source = await readFile(path.join(dir, file), 'utf8').catch(() => null);
+    if (source === null) continue;
+    const app = PYTHON_APP.exec(source);
+    if (app) return { file, app: app[1], framework: app[2] };
+    fallback ||= { file };
   }
-  return null;
+  return fallback || {};
+}
+
+async function hasGoMain(dir, files) {
+  for (const file of files) {
+    if (!file.endsWith('.go') || file.endsWith('_test.go')) continue;
+    const src = await readFile(path.join(dir, file), 'utf8').catch(() => '');
+    if (/^\s*package\s+main\b/m.test(src)) return true;
+  }
+  return false;
+}
+
+// 清单目录不一定是服务。已有父项目时，仅把有独立运行线索的子目录拆出来。
+// 没有父项目时，仍应允许用户为各份清单独立补充启动命令。
+async function serviceRoots(root) {
+  const { files, manifests, truncated } = await inventory(root);
+  const folders = new Map();
+  const dirsWithManifests = new Set(manifests.map((m) => path.posix.dirname(m.file)));
+  const pythonDirs = new Set(manifests.filter((m) => m.ecosystem === 'python').map((m) => path.posix.dirname(m.file)));
+  for (const file of files) {
+    const dir = relativeDir(root, file);
+    if (!folders.has(dir)) folders.set(dir, new Set());
+    folders.get(dir).add(path.basename(file));
+  }
+  const roots = [];
+  const nestedUnder = (parents, dir) => parents.some((parent) => parent === '.' || dir.startsWith(parent + '/'));
+  const candidates = [...folders.keys()].sort((a, b) => a === '.' ? -1 : b === '.' ? 1 : a.localeCompare(b));
+  for (const dir of candidates) {
+    const names = folders.get(dir);
+    const nested = nestedUnder(roots, dir);
+    const standalone = !nested && (dirsWithManifests.has(dir) || names.has('index.html') || PYTHON_ENTRIES.some((f) => names.has(f)));
+    let service = names.has('Dockerfile') || standalone;
+    if (!service && names.has('package.json')) {
+      const pkg = await readJson(path.join(root, dir, 'package.json')).catch(() => null);
+      service = Boolean(pkg?.scripts?.start || pkg?.scripts?.serve);
+    }
+    // replace 指向的本地 Go 库也可能有 go.mod，不能把它从父服务上下文剔除。
+    if (!service && names.has('go.mod')) service = await hasGoMain(path.join(root, dir), names);
+    if (!service && pythonDirs.has(dir)) {
+      const entry = await pythonEntry(path.join(root, dir));
+      service = Boolean(entry.app);
+    }
+    if (service) roots.push(dir);
+  }
+  // 无启动入口的 workspace 根清单通常只管理子包，避免把它当成可运行的服务。
+  if (roots.length > 1 && roots[0] === '.' && folders.get('.').has('package.json') && !folders.get('.').has('Dockerfile')) {
+    const pkg = await readJson(path.join(root, 'package.json')).catch(() => null);
+    if (pkg?.workspaces && !pkg.scripts?.start && !pkg.scripts?.serve) roots.shift();
+  }
+  return { services: roots.length ? roots : ['.'], truncated };
+}
+
+async function selectService(root, service) {
+  const { services, truncated } = await serviceRoots(root);
+  if (service !== undefined && service !== null && typeof service !== 'string') throw new Error('服务名必须是相对目录');
+  const selected = service?.trim().replace(/\\/g, '/').replace(/\/$/, '').replace(/^\.\//, '');
+  if (service?.trim() && (!selected || !services.includes(selected))) {
+    throw new Error(`未找到服务 ${service}。可选目录 ${services.join('、')}`);
+  }
+  const chosen = selected || (services.length === 1 ? services[0] : null);
+  const stackRoot = chosen === '.' || !chosen ? '' : chosen;
+  const excludeDirs = services
+    .filter((dir) => dir !== '.' && dir !== chosen && (!stackRoot || dir.startsWith(stackRoot + '/')))
+    .map((dir) => stackRoot ? dir.slice(stackRoot.length + 1) : dir);
+  return { services, service: chosen, needsService: !chosen, stackRoot, excludeDirs, truncated };
 }
 
 /** 各语言栈的推断规则（自动生成 Dockerfile 用）。 */
@@ -36,16 +107,24 @@ const STACKS = {
     markers: ['package.json'],
     base: (major) => `node:${major}-alpine`,
     async inspect(dir) {
-      const pkg = (await readJsonSafe(path.join(dir, 'package.json'))) || {};
+      const pkg = await readJson(path.join(dir, 'package.json')).catch(() => null) || {};
       const scripts = pkg.scripts || {};
-      const manager = (await existsAny(dir, ['pnpm-lock.yaml'])) ? 'pnpm'
-        : (await existsAny(dir, ['yarn.lock'])) ? 'yarn'
-        : (await existsAny(dir, ['package-lock.json'])) ? 'npm' : 'npm';
-      const install = { npm: 'npm ci --no-audit --no-fund', pnpm: 'pnpm install --frozen-lockfile', yarn: 'yarn install --frozen-lockfile' }[manager];
+      const declared = /^(pnpm|yarn|npm)@/.exec(pkg.packageManager || '')?.[1];
+      const locks = { pnpm: 'pnpm-lock.yaml', yarn: 'yarn.lock', npm: 'package-lock.json' };
+      const lock = await existsAny(dir, Object.values(locks));
+      const manager = declared || Object.keys(locks).find((key) => locks[key] === lock) || 'npm';
+      const locked = await exists(path.join(dir, locks[manager]))
+        || (manager === 'npm' && await exists(path.join(dir, 'npm-shrinkwrap.json')));
+      const modernYarn = /^yarn@(?:[2-9]|\d{2,})\./.test(pkg.packageManager || '') || await exists(path.join(dir, '.yarnrc.yml'));
+      const install = {
+        npm: locked ? 'npm ci --no-audit --no-fund' : 'npm install --no-audit --no-fund',
+        pnpm: locked ? 'pnpm install --frozen-lockfile' : 'pnpm install',
+        yarn: 'yarn install' + (locked ? modernYarn ? ' --immutable' : ' --frozen-lockfile' : ''),
+      }[manager];
       return {
         manager,
-        versionHint: pkg.engines?.node ? Number(String(pkg.engines.node).replace(/\D+/g, '').slice(0, 2)) || 22 : 22,
-        install: (await exists(path.join(dir, 'package-lock.json'))) || manager !== 'npm' ? install : 'npm install --no-audit --no-fund',
+        versionHint: Number(/\d+/.exec(pkg.engines?.node || '')?.[0]) || 22,
+        install,
         build: scripts.build ? `${manager === 'npm' ? 'npm run' : manager} build` : null,
         buildFrom: scripts.build ? 'package.json 的 build 脚本' : null,
         start: scripts.start ? `${manager === 'npm' ? 'npm run' : manager} start`
@@ -62,37 +141,46 @@ const STACKS = {
   },
   python: {
     label: 'Python',
-    markers: ['requirements.txt', 'pyproject.toml', 'Pipfile', 'setup.py', 'main.py', 'app.py'],
+    markers: ['requirements.txt', 'pyproject.toml', 'Pipfile', 'setup.py', 'environment.yml', 'environment.yaml', 'main.py', 'app.py', 'manage.py', 'server.py', 'api.py'],
     base: () => 'python:3.12-slim',
-    async inspect(dir) {
-      const reqs = await readFile(path.join(dir, 'requirements.txt'), 'utf8').catch(() => '');
-      const entry = await existsAny(dir, ['main.py', 'app.py', 'manage.py', 'server.py']);
-      const isFastapi = /fastapi|uvicorn/i.test(reqs);
-      const isFlask = /flask/i.test(reqs);
+    async inspect(dir, analysis, excludeDirs) {
+      const { file, app, framework } = await pythonEntry(dir, excludeDirs);
+      const moduleName = file?.replace(/\.py$/, '').replaceAll('/', '.');
+      const server = framework === 'FastAPI' ? `uvicorn ${moduleName}:${app} --host 0.0.0.0`
+        : framework === 'Flask' ? `flask --app ${moduleName}:${app} run --host 0.0.0.0`
+        : null;
+      const manifests = analysis.dependencies.python.manifests.filter((item) => !item.includes('/'));
+      if (analysis.lockfiles.includes('Pipfile.lock')) manifests.push('Pipfile.lock');
+      const install = pythonInstallCommand(manifests);
+      const hasTests = await exists(path.join(dir, 'tests'));
       return {
         manager: 'pip',
-        versionHint: 3.12,
-        install: (await exists(path.join(dir, 'requirements.txt'))) ? 'pip install --no-cache-dir -r requirements.txt' : null,
+        versionHint: '3.12',
+        install,
+        needsInstall: manifests.length > 0 && !install,
         build: null,
-        start: entry ? (isFastapi ? `uvicorn ${entry.replace(/\.py$/, '')}:app --host 0.0.0.0` : `python ${entry}`) : null,
-        startFrom: entry ? `找到入口 ${entry}` : null,
-        test: (await exists(path.join(dir, 'tests'))) ? 'pytest -q' : null,
-        testFrom: (await exists(path.join(dir, 'tests'))) ? '有 tests/ 目录' : null,
-        entry,
-        framework: isFastapi ? 'fastapi' : isFlask ? 'flask' : null,
+        start: file ? server || `python ${file}` : null,
+        startFrom: file ? `找到入口 ${file}${framework ? ' (' + framework + ')' : ''}` : null,
+        test: hasTests ? 'pytest -q' : null,
+        testFrom: hasTests ? '有 tests/ 目录' : null,
+        entry: file,
+        server,
       };
     },
   },
   go: {
     label: 'Go',
     markers: ['go.mod'],
-    base: () => 'golang:1.22-alpine',
+    base: (version) => `golang:${version}-alpine`,
     async inspect(dir) {
       const mod = await readFile(path.join(dir, 'go.mod'), 'utf8').catch(() => '');
       const moduleName = /^module\s+(\S+)/m.exec(mod)?.[1] || null;
+      const toolchain = /^\s*toolchain\s+go(\d+\.\d+)\b/m.exec(mod)?.[1];
+      const go = /^\s*go\s+(\d+\.\d+)\b/m.exec(mod)?.[1];
       return {
         manager: 'go',
-        versionHint: 1.22,
+        versionHint: toolchain || go || '1.22',
+        versionFrom: toolchain ? 'go.mod 的 toolchain 版本' : go ? 'go.mod 的 go 版本' : 'Go 默认版本',
         install: 'go mod download',
         build: 'go build -o /app/server .',
         start: '/app/server',
@@ -122,38 +210,19 @@ const STACKS = {
 /** 支持的自动生成栈；其它生态（Java/Ruby/PHP/Rust/.NET）只识别、不自动生成。 */
 const SUPPORTED_ECOSYSTEMS = new Set(['node', 'python', 'go']);
 
-/**
- * 识别语言栈：
- *   1) 优先根目录的标记文件（保持原有行为，例如根 package.json 就是 Node 项目）；
- *   2) 根目录没有时，从完整分析报告里找（支持 monorepo / 后端在子目录的情况）；
- *   3) 只有不支持的生态时，返回 unknown 并给出原因。
- */
+/** 已选服务只按自己的根清单推断。子目录解析出的依赖不参与主栈判定。 */
 async function detectStack(dir, analysis) {
   const scores = [];
   for (const [id, stack] of Object.entries(STACKS)) {
     const hits = [];
     for (const marker of stack.markers) if (await exists(path.join(dir, marker))) hits.push(marker);
-    if (hits.length) scores.push({ id, stack, hits, source: `找到 ${hits.join('、')}`, score: hits.length + 10, rootDir: dir });
+    if (id === 'python' && !hits.length) {
+      const manifest = analysis.dependencies.python.manifests.find((item) => !item.includes('/'));
+      if (manifest) hits.push(manifest);
+    }
+    if (hits.length) scores.push({ id, stack, source: `找到 ${hits.join('、')}`, score: hits.length });
   }
-  if (scores.length) {
-    scores.sort((a, b) => b.score - a.score);
-    return scores[0];
-  }
-  // 根目录没有标记：看分析结果（子目录里的生态）
-  const supported = analysis.ecosystems.filter((eco) => SUPPORTED_ECOSYSTEMS.has(eco.id));
-  if (supported.length) {
-    supported.sort((a, b) => b.packages.length - a.packages.length || b.manifests.length - a.manifests.length);
-    const primary = supported[0];
-    const stack = STACKS[primary.id];
-    const manifests = primary.manifests.map((item) => item.file);
-    // 清单可能在子目录里：取它们目录的公共父目录作为「栈根」，构建和推断都在这里做
-    const dirs = manifests.map((file) => path.dirname(path.join(dir, file))).filter((value) => value);
-    let rootDir = dirs[0] || dir;
-    while (rootDir !== dir && !dirs.every((value) => value === rootDir || value.startsWith(rootDir + path.sep))) rootDir = path.dirname(rootDir);
-    if (!dirs.every((value) => value === rootDir || value.startsWith(rootDir + path.sep))) rootDir = dir;
-    return { id: primary.id, stack, hits: manifests, source: `分析发现 ${primary.label}（${manifests.join('、')}）`, score: 5, fromAnalysis: true, rootDir };
-  }
-  return null;
+  return scores.sort((a, b) => b.score - a.score)[0];
 }
 
 /**
@@ -181,23 +250,38 @@ function backendSummary(primaryStack, analysis) {
 /**
  * 扫描源码，返回打镜像所需的全部事实。
  * @param {string} sourceDir 代码目录（已解包的）
+ * @param {{service?: string}} [options] 相对服务目录，根目录为点号
  */
-export async function scanSource(sourceDir) {
+export async function scanSource(sourceDir, { service } = {}) {
   const info = await stat(sourceDir).catch(() => null);
   if (!info?.isDirectory()) throw new Error(`不是目录：${sourceDir}`);
 
   const facts = {};
   const notes = [];
-  const analysis = await analyzeProject(sourceDir);
-  const hasDockerfile = await exists(path.join(sourceDir, 'Dockerfile'));
+  const selection = await selectService(sourceDir, service);
+  const { stackRoot, services, needsService, excludeDirs } = selection;
+  const stackDir = path.join(sourceDir, stackRoot);
+  const analysis = await analyzeProject(stackDir, { excludeDirs });
+  const dockerfile = analysis.dockerfiles.find((file) => file.file === 'Dockerfile');
+  const hasDockerfile = !needsService && Boolean(dockerfile);
+  if (selection.truncated) notes.push('服务目录盘点达到文件数上限，可能遗漏服务。可直接传入目标目录。');
+  if (needsService) notes.push(`发现多个服务，请用 --service 选择目录（${services.join('、')}），再确认参数。`);
+  if (excludeDirs.length && !needsService) {
+    notes.push(`其他服务不参与扫描（${excludeDirs.join('、')}）。` + (hasDockerfile
+      ? '自有 Dockerfile 的上下文仍按 .dockerignore 控制。' : '生成镜像时也排除这些目录。'));
+  }
 
   // ① 语言栈
-  const detected = await detectStack(sourceDir, analysis);
-  if (detected) {
+  const detected = !needsService && await detectStack(stackDir, analysis);
+  if (needsService) {
+    facts.stack = fact('multiple', '待选择服务');
+  } else if (detected) {
     facts.stack = fact(detected.id, detected.source, 'high');
   } else {
     const unsupported = analysis.ecosystems.filter((eco) => !SUPPORTED_ECOSYSTEMS.has(eco.id));
-    if (unsupported.length) {
+    if (unsupported.length && hasDockerfile) {
+      facts.stack = fact('dockerfile', '检测到依赖清单，按源码 Dockerfile 构建');
+    } else if (unsupported.length) {
       const labels = unsupported.map((eco) => `${eco.label}（${eco.manifests.map((m) => m.file).join('、')}）`).join('；');
       notes.push(`检测到 ${labels}，但自动生成 Dockerfile 目前只支持 Node / Python / Go / 静态站点：请提供 Dockerfile，或用 --base 和 --start 指定构建方式`);
       facts.stack = fact('unknown', `检测到不支持的生态：${unsupported.map((eco) => eco.label).join('、')}`, 'low');
@@ -211,10 +295,7 @@ export async function scanSource(sourceDir) {
 
   const stackId = facts.stack.value;
   const stack = STACKS[stackId];
-  // 栈根：根目录有标记就是项目根；子目录发现的栈（如 monorepo 的 services/api）在各自主目录里 inspect
-  const stackDir = detected?.rootDir || sourceDir;
-  const stackRoot = path.relative(sourceDir, stackDir).split(path.sep).join('/');
-  const inspected = stack ? await stack.inspect(stackDir) : {};
+  const inspected = stack ? await stack.inspect(stackDir, analysis, excludeDirs) : {};
 
   // ② 基础镜像
   if (detected) {
@@ -240,16 +321,24 @@ export async function scanSource(sourceDir) {
     : (analysis.commands.start[0] ? fact(analysis.commands.start[0].value, analysis.commands.start[0].source, 'medium') : fact(null, '未能推断启动命令', 'low'));
   facts.testCommand = inspected.test ? fact(inspected.test, inspected.testFrom || '测试目录', 'medium') : fact(null, '没有测试命令', 'low');
 
-  // ④ 基础镜像以 Dockerfile 的 FROM 为准（有 Dockerfile 时）
-  const dockerfileText = await readFile(path.join(sourceDir, 'Dockerfile'), 'utf8').catch(() => '');
-  const from = dockerfileFrom(dockerfileText);
-  if (from) facts.baseImage = fact(from, '你的 Dockerfile 的 FROM（构建时以它为准）', 'high');
+  // 使用已有 Dockerfile 时优先展示最终镜像命令，避免把推断的启动脚本当成实际命令。
+  if (hasDockerfile) {
+    facts.baseImage = fact(dockerfile.baseImage, 'Dockerfile 最终构建阶段 FROM');
+    const command = [dockerfile.entrypoint, dockerfile.cmd].filter(Boolean).join(' ');
+    facts.startCommand = fact(command || null, command ? 'Dockerfile 的 ENTRYPOINT / CMD' : '沿用基础镜像的默认命令');
+    facts.installCommand = fact(null, '由 Dockerfile 控制');
+    facts.buildCommand = fact(null, '由 Dockerfile 控制');
+  }
 
   // ⑤ 端口：Dockerfile EXPOSE > compose > 源码扫描（analysis.signals.ports 已按此顺序）
-  const firstPort = analysis.signals.ports[0];
+  const firstPort = analysis.signals.ports.find((item) => item.file === 'Dockerfile') || analysis.signals.ports[0];
   if (firstPort) facts.port = fact(firstPort.value, firstPort.source, firstPort.source.includes('EXPOSE') ? 'high' : 'medium');
   else if (inspected.static) facts.port = fact(80, 'nginx 默认', 'high');
   else facts.port = fact(8080, '常见默认值', 'low');
+
+  if (inspected.server && !hasDockerfile) {
+    facts.startCommand.value = `${inspected.server} --port ${facts.port.value}`;
+  }
 
   // ⑥ 健康检查：Dockerfile HEALTHCHECK > 源码路由（按规范度择优）
   // 所有候选都带出去（plan.healthCandidates / JSON / Web 可选），推荐值仍取规范度最高的那个
@@ -265,13 +354,9 @@ export async function scanSource(sourceDir) {
   facts.envNames = fact(analysis.signals.envNames, analysis.signals.envNames.length ? '源码 / Dockerfile / compose / .env 样例里读到的变量名' : '没有发现运行时环境变量', 'medium');
 
   // ⑦b 语言：主栈 + 分析到的其它生态（多语言项目一并列出，可人工修改）
-  const primaryLabel = stack?.label || (stackId === 'dockerfile' ? '已有 Dockerfile' : '');
-  let languageLabels = [];
-  if (primaryLabel === '已有 Dockerfile') languageLabels = ['已有 Dockerfile'];
-  else {
-    languageLabels = [...new Set([primaryLabel, ...analysis.ecosystems.map((eco) => eco.label)].filter(Boolean))];
-    if (!languageLabels.length) languageLabels = ['未知'];
-  }
+  const languageLabels = needsService ? ['待选择服务']
+    : [...new Set([stack?.label, ...analysis.ecosystems.map((eco) => eco.label)].filter(Boolean))];
+  if (!languageLabels.length) languageLabels.push(hasDockerfile ? '已有 Dockerfile' : '未知');
   const stackLabel = languageLabels.join(' + ');
 
   // ⑧ 依赖环境：Python / 系统包 / 其他后端生态
@@ -322,26 +407,31 @@ export async function scanSource(sourceDir) {
     languages: languageLabels,
     hasDockerfile,
     stackRoot,
+    service: selection.service, services, needsService,
+    excludeDirs: hasDockerfile ? [] : excludeDirs,
+    pythonServer: hasDockerfile ? null : inspected.server,
+    needsInstall: !hasDockerfile && Boolean(inspected.needsInstall),
     healthCandidates,
     facts,
     notes,
     analysis,
     // 顺带给出镜像名建议
-    suggestedTag: suggestedTag(inspected),
+    suggestedTag: suggestedTag({ ...inspected, name: inspected.name || stackRoot }),
   };
 }
 
 function suggestedTag(inspected) {
   const raw = String(inspected.name || 'app');
-  const name = raw.replace(/^@/, '').replace(/[/_\s]+/g, '-').toLowerCase().replace(/[^a-z0-9.-]/g, '');
-  return `${name || 'app'}:${inspected.version ? String(inspected.version).replace(/[^0-9a-zA-Z.-]/g, '') : 'latest'}`;
+  const name = raw.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 255).replace(/^-|-$/g, '');
+  const version = String(inspected.version || '').replace(/[^0-9a-zA-Z._-]/g, '').replace(/^[.-]+/, '').slice(0, 128);
+  return `${name || 'app'}:${version || 'latest'}`;
 }
 
 /**
  * 如果是压缩包，先解出来。
  * @returns {{dir: string, cleanup: () => Promise<void>, archive: string|null}}
  */
-export async function prepareSource(input) {
+export async function prepareSource(input, { signal } = {}) {
   const abs = path.resolve(input);
   if (!(await exists(abs))) throw new Error(`路径不存在：${input}`);
   const info = await stat(abs);
@@ -350,17 +440,19 @@ export async function prepareSource(input) {
   if (!/\.(zip|tar|tar\.gz|tgz|tar\.bz2|tbz2|tar\.xz|txz)$/i.test(abs)) {
     throw new Error(`既不是目录也不是支持的压缩包（.zip/.tar/.tar.gz/.tgz/.tar.bz2/.tar.xz）：${input}`);
   }
-  const { mkdtemp, readdir, cp, rm } = await import('node:fs/promises');
+  const { mkdtemp, readdir, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
   const dir = await mkdtemp(path.join(tmpdir(), 'tc-src-'));
   const { runCommand } = await import('../runtime.mjs');
   const extract = /\.zip$/i.test(abs)
     ? { command: 'unzip', args: ['-q', abs, '-d', dir] }
     : { command: 'tar', args: ['-xf', abs, '-C', dir] };
-  const result = await runCommand({ ...extract, timeoutMs: 300000 });
-  if (result.code !== 0) {
-    await cp(abs, path.join(dir, path.basename(abs))).catch(() => {});
-    throw new Error(`解压失败：${result.tail.split('\n').slice(-2).join(' ')}`);
+  try {
+    const result = await runCommand({ ...extract, timeoutMs: 300000, signal });
+    if (result.code !== 0) throw new Error(`解压失败：${result.tail.split('\n').slice(-2).join(' ')}`);
+  } catch (error) {
+    await rm(dir, { recursive: true, force: true });
+    throw error;
   }
   // 压缩包里如果只有一层目录，就进那层
   const entries = (await readdir(dir, { withFileTypes: true })).filter((entry) => !entry.name.startsWith('.'));

@@ -1,0 +1,45 @@
+# 真实镜像验收
+
+从仓库根目录运行。要求 Node 18+、Docker 引擎、系统 `tar` 和足够的本地镜像及导出空间。首次运行需要镜像源、PyPI 和构建依赖可用。缺少 Docker 时命令会失败。所有项目为本仓库内的合成样例。
+
+```sh
+npm run test:images
+node tests/acceptance/run.mjs go go-fail
+node tests/acceptance/run.mjs --extended
+node tests/acceptance/run.mjs --variants
+TC_REPORT=acceptance.json npm run test:images:all
+```
+
+默认采用 Docker 服务端架构。确实具备目标平台运行能力时，可用 `TC_TEST_PLATFORM=linux/amd64` 或 `TC_TEST_PLATFORM=linux/arm64` 指定平台。`TC_REPORT` 每完成一例写入一次，包含镜像 ID、大小、测试阶段、退出码、测试输出尾部、tar 摘要和恢复后的 HTTP 结果。
+
+| 场景 | 需要验证的行为 |
+| --- | --- |
+| `node` | 构建脚本写出产物，`node --test` 读取产物，业务接口返回产物内容 |
+| `fastapi`、`fastapi-port` | 安装 requirements，实际运行 Uvicorn，验证默认端口 8080 与覆盖端口 9018，运行 pytest |
+| `pyproject` | `pip install .` 安装本地项目，读取已安装包版本，发起业务请求 |
+| `go`、`go-fail` | 最终运行镜像冒烟，编译阶段运行 `go test`。故意失败的测试必须触发退出码 3 和 `failedAt=test`，保留原标签且不生成 tar |
+| `static` | nginx 使用自定义端口 8193，运行配置和文件断言 |
+| `dockerfile`、`child-dockerfile` | 保留 dist，使用项目 Dockerfile 及专用忽略规则，覆盖 ENTRYPOINT 运行测试，含压缩包子服务 |
+| `monorepo` | 扫描多服务 tar.gz，未选择时列出候选，指定 api 后验证业务响应 |
+| `ruby`、`php`、`dotnet`、`java`、`rust` | 项目提供 Dockerfile，分别使用 Ruby、PHP、.NET SDK、JDK、Cargo 构建或检查真实源码，运行语言原生断言和 HTTP 服务 |
+| `pnpm`、`yarn` | 使用项目声明的包管理器安装、编译、启动和执行 Node 测试 |
+| `flask` | 非默认实例名、端口 8216、Flask 测试客户端及恢复后的业务请求 |
+| `mixed` | Node 服务中安装 Python 和辅助依赖。验证 Node 产物与 Python 包版本 |
+
+核心十例使用 Node 22 Alpine、Python 3.12 slim、Go 1.22 Alpine 和 nginx Alpine。四个变体用例还需访问 npm、Alpine 和 PyPI。五个自带 Dockerfile 的语言用例从 Docker Official Images 的公共 ECR 仓库与 Microsoft Container Registry 获取镜像。各自的具体标签见 `fixtures.mjs`、`extended.mjs` 与自动模板。
+
+正向用例依次构建、HTTP 冒烟、容器测试、导出 tar、删除测试标签，独立计算 SHA-256 并比对报告。确认原标签不存在后再用 `docker load` 恢复，核对 ID 及平台，以 `--pull=never` 启动并校验 `GET /answer` 的 HTTP 200 和具体内容。测试仅删除当次随机标签、容器与临时文件，保留基础镜像和 Docker 缓存。同一引擎回载不能证明另一台机器可运行。
+
+## 可选浏览器验收
+
+需另备 Python Playwright 及 Chromium，默认回归不依赖该环境。在一个终端启动独立测试服务，在另一个终端执行脚本。不要与正在使用的 Web 任务共用端口。
+
+```sh
+node bin/toolchain.mjs build-serve --port 4893
+```
+
+```sh
+TC_WEB_PORT=4893 python3 tests/acceptance/web.py
+```
+
+使用已安装的 Chrome 时另设 `TC_BROWSER=chrome`。脚本验证服务选择、启动命令补填、非法端口、HTTP 重试、运行时 env 注入和取消清理。完成后可用 Ctrl+C 停止测试服务。

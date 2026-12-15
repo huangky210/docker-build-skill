@@ -93,7 +93,7 @@ test('子目录栈（monorepo）：栈根识别、inspect、计划与生成 Dock
     assert.deepEqual(validatePlan(plan), [], '子目录栈不应因缺必填而卡住');
     const text = renderDockerfile(plan, { lockfiles: await detectLockfiles(path.join(root, 'services/api')) });
     assert.match(text, /COPY requirements\.txt \.\//, '上下文是栈根，requirements.txt 就在根');
-    assert.match(text, /CMD \["sh", "-c", "uvicorn app:app --host 0\.0\.0\.0"\]/);
+    assert.match(text, /CMD \["sh", "-c", "uvicorn app:app --host 0\.0\.0\.0 --port 8080"\]/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -223,8 +223,8 @@ test('跨发行版系统包：apt-only 自动选 Debian 基础镜像；显式 al
     const defaultText = renderDockerfile(buildPlan({ scan, overrides: {}, sourceLabel: root }), { lockfiles: [] });
     assert.match(defaultText, /FROM node:22-bookworm AS deps/);
     assert.match(defaultText, /RUN apt-get update && apt-get install -y --no-install-recommends .*ffmpeg.*libgl1.*fonts-noto-cjk/, 'apt 包应直接安装');
-    assert.match(defaultText, /COPY vendor\/py\/requirements\.txt \/tmp\/req-0\.txt/);
-    assert.match(defaultText, /RUN python3 -m pip install --no-cache-dir -r \/tmp\/req-0\.txt/);
+    assert.match(defaultText, /COPY \. \.[\s\S]*RUN cd \.\/vendor\/py && python3 -m pip install --no-cache-dir -r requirements\.txt/);
+    assert.doesNotMatch(defaultText, /\/tmp\/req-/, '原地安装，保留清单对同目录文件的相对引用');
     assert.match(defaultText, /ENV PIP_BREAK_SYSTEM_PACKAGES=1/);
     assert.ok(!defaultText.includes('apk add'), 'debian 上不应生成 apk');
     assert.ok(!defaultText.includes('无法自动翻译'), '全部装上了就不该有未安装提醒');
@@ -234,7 +234,7 @@ test('跨发行版系统包：apt-only 自动选 Debian 基础镜像；显式 al
     assert.match(alpineText, /RUN apk add --no-cache python3 py3-pip ffmpeg/, '常见包应翻译成 apk 包名');
     assert.match(alpineText, /# 注意：以下系统包未在 alpine 基础镜像上安装（无法自动翻译）：.*libgl1.*fonts-noto-cjk/, '翻译不了的包要明说');
     assert.ok(!alpineText.includes('apt-get install'), 'alpine 上不应生成 apt-get');
-    assert.match(alpineText, /pip install --no-cache-dir -r \/tmp\/req-0\.txt/);
+    assert.match(alpineText, /RUN cd \.\/vendor\/py && python3 -m pip install --no-cache-dir -r requirements\.txt/);
 
     // 只有 apk 包时不改基础镜像
     const apkRoot = await project({

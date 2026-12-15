@@ -34,6 +34,7 @@ const MANIFEST_KINDS = [
   { file: 'pyproject.toml', ecosystem: 'python' },
   { file: 'Pipfile', ecosystem: 'python' },
   { file: 'environment.yml', ecosystem: 'python' },
+  { file: 'environment.yaml', ecosystem: 'python' },
   { file: 'setup.py', ecosystem: 'python' },
   { file: 'go.mod', ecosystem: 'go' },
   { file: 'pom.xml', ecosystem: 'java' },
@@ -50,7 +51,7 @@ const ECOSYSTEM_LABELS = {
 };
 
 const HEALTH_HINTS = ['/health', '/healthz', '/healthcheck', '/ping', '/api/health', '/readyz', '/ready', '/livez', '/health/live', '/health/ready', '/actuator/health', '/status', '/api/healthz'];
-const LOCKFILES = ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', 'uv.lock', 'poetry.lock', 'Pipfile.lock', 'go.sum', 'Cargo.lock', 'composer.lock', 'Gemfile.lock', 'requirements.lock'];
+const LOCKFILES = ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', 'uv.lock', 'poetry.lock', 'Pipfile.lock', 'go.sum', 'Cargo.lock', 'composer.lock', 'Gemfile.lock', 'requirements.lock'];
 
 const EMPTY = { dependencies: {} };
 
@@ -94,7 +95,8 @@ async function readJsonSafe(file) {
 const relative = (root, file) => path.relative(root, file).split(path.sep).join('/') || path.basename(file);
 
 /** 盘点：目录遍历 + 文件分类 + 跳过目录统计。 */
-async function inventory(root) {
+export async function inventory(root, { excludeDirs = [] } = {}) {
+  const excluded = new Set(excludeDirs);
   const files = [];
   const skipped = new Map(); // 目录名 → 跳过的文件数（估算）
   const walk = async (dir, depth) => {
@@ -104,6 +106,7 @@ async function inventory(root) {
       if (files.length >= MAX_FILES) return;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
+        if (excluded.has(relative(root, full))) continue;
         if (SKIP_DIRS.has(entry.name)) {
           skipped.set(entry.name, (skipped.get(entry.name) || 0) + 1);
           continue;
@@ -132,6 +135,7 @@ async function inventory(root) {
       || (/^requirements.*\.txt$/i.test(base) ? { file: base, ecosystem: 'python' } : null)
       || (/\.(csproj|fsproj|vbproj|sln)$/i.test(base) ? { file: base, ecosystem: 'dotnet' } : null);
     if (manifestKind) { manifests.push({ file: rel, ecosystem: manifestKind.ecosystem, kind: base }); byKind.manifest += 1; continue; }
+    if (/\.dockerignore$/i.test(base)) { byKind.config += 1; continue; }
     if (/^dockerfile(\..+)?$/i.test(base) || base === 'Containerfile') { byKind.docker += 1; continue; }
     if (/^(docker-)?compose(\.[a-z]+)?\.ya?ml$/i.test(base)) { byKind.compose += 1; continue; }
     if (ext === '.sh' || ext === '.bash' || (base.startsWith('Makefile')) || base === 'Procfile' || base === 'Procfile.dev') { byKind.script += 1; continue; }
@@ -154,7 +158,7 @@ function parseRequirements(text) {
   const names = [];
   for (const raw of String(text).split(/\r?\n/)) {
     const line = raw.replace(/#.*$/, '').trim();
-    if (!line || line.startsWith('-') || /^https?:/i.test(line)) continue;
+    if (!line || !/^[a-z0-9]/i.test(line) || /^(?:[^@\s]+[:/]|\S+\.(?:whl|tar\.gz|zip)\b)/i.test(line)) continue;
     const match = /^([A-Za-z0-9_.\-]+)(?:\[[^\]]*\])?/.exec(line);
     if (match) names.push(match[1]);
   }
@@ -173,23 +177,34 @@ function parsePipfile(text) {
   }
   return names;
 }
-function parsePyproject(text) {
+// 仅提取待确认的包名。安装阶段由 pip 读取原始清单，不能根据名称重建版本条件。
+function namesFromStrings(text) {
   const names = [];
-  let inDeps = false;
-  for (const raw of String(text).split(/\r?\n/)) {
+  for (const m of text.matchAll(/"((?:\\.|[^"\\])*)"|'([^']*)'|#[^\r\n]*/g)) {
+    const name = (m[1] ?? m[2])?.trim().match(/^[a-z0-9][\w.-]*/i)?.[0];
+    if (name) names.push(name);
+  }
+  return names;
+}
+function parsePyproject(text) {
+  const names = new Set();
+  let section = '';
+  let reading = false;
+  for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
-    if (/^\[project\]/.test(line)) { inDeps = false; continue; }
-    if (/^dependencies\s*=\s*\[/.test(line)) { inDeps = true; }
-    if (/^\[tool\.poetry\.dependencies\]/.test(line)) { inDeps = true; continue; }
-    if (/^\[/.test(line) && !/tools?\.poetry\.dependencies/.test(line)) { inDeps = false; continue; }
-    if (!inDeps) continue;
-    for (const match of String(raw).matchAll(/["']([A-Za-z0-9_.\-]+)(?:\[[^\]]*\])?\s*[=<>~!^]/g)) names.push(match[1]);
-    if (/^["']?([A-Za-z0-9_.\-]+)["']?\s*=/.test(line) && !/^\[/.test(line)) {
-      const m = /^["']?([A-Za-z0-9_.\-]+)["']?\s*=/.exec(line);
-      if (m && m[1] !== 'python') names.push(m[1]);
+    const header = /^\[([^\]]+)\]/.exec(line);
+    if (header) { section = header[1]; reading = false; continue; }
+    if (section === 'tool.poetry.dependencies') {
+      const key = /^["']?([\w.-]+)["']?\s*=/.exec(line)?.[1];
+      if (key && key !== 'python') names.add(key);
+    } else if (section === 'project') {
+      if (/^dependencies\s*=\s*\[/.test(line)) reading = true;
+      if (!reading) continue;
+      for (const name of namesFromStrings(line)) names.add(name);
+      if (/\]\s*(?:#.*)?$/.test(line)) reading = false;
     }
   }
-  return [...new Set(names)];
+  return [...names];
 }
 /** conda environment.yml 的 dependencies 列表（只取包名，跳过 pip 子列表里的版本标记）。 */
 function parseEnvironmentYml(text) {
@@ -208,9 +223,8 @@ function parseEnvironmentYml(text) {
 
 /** setup.py 的 install_requires 列表。 */
 function parseSetupPy(text) {
-  const block = /install_requires\s*=\s*\[([\s\S]*?)\]/.exec(String(text));
-  if (!block) return [];
-  return [...new Set([...block[1].matchAll(/["']([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?\s*[=<>~!]/g)].map((m) => m[1]))];
+  const block = /install_requires\s*=\s*\[((?:"(?:\\.|[^"\\])*"|'[^']*'|[^"'\]])*)\]/.exec(text);
+  return [...new Set(namesFromStrings(block?.[1] || ''))];
 }
 
 function parsePipInstallText(text) {
@@ -239,9 +253,12 @@ function parseDockerfile(text) {
     systemPackages: [], systemByManager: { apt: [], apk: [], yum: [] },
     pipPackages: [], envKeys: [], healthcheck: null,
   };
+  const stages = new Map();
+  let env = new Map();
+  let ownCmd = false;
   const expand = (value) => String(value)
-    .replace(/\$\{([A-Z0-9_]+)(:-[^}]*)?\}/gi, (m, name, fallback) => info.args[name] ?? (fallback ? fallback.slice(2) : m))
-    .replace(/\$([A-Z0-9_]+)/g, (m, name) => info.args[name] ?? m);
+    .replace(/\$\{([A-Z0-9_]+)(:-[^}]*)?\}/gi, (m, name, fallback) => env.get(name) ?? info.args[name] ?? (fallback ? fallback.slice(2) : m))
+    .replace(/\$([A-Z0-9_]+)/gi, (m, name) => env.get(name) ?? info.args[name] ?? m);
   const joined = String(text).replace(/\\\r?\n/g, ' ');
   for (const raw of joined.split(/\r?\n/)) {
     const line = raw.trim();
@@ -254,22 +271,53 @@ function parseDockerfile(text) {
     }
     // FROM 支持 --platform=... 与 AS 别名；取最后一个 stage 作为运行镜像
     if ((m = /^FROM\s+(--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?/i.exec(line))) {
+      // 依赖统计覆盖全部阶段，运行命令和端口只继承 FROM 指定的父阶段。
+      const previous = info.stages.at(-1)?.as;
+      if (previous) {
+        const { baseImage, expose, cmd, entrypoint, workdir, healthcheck } = info;
+        stages.set(previous.toLowerCase(), { baseImage, expose, cmd, entrypoint, workdir, healthcheck, env });
+      }
+      env = new Map();
       const image = expand(m[2]);
+      const parent = stages.get(image.toLowerCase());
+      env = new Map(parent?.env);
+      ownCmd = false;
+      Object.assign(info, {
+        baseImage: parent?.baseImage ?? image, expose: [...(parent?.expose || [])],
+        cmd: parent?.cmd ?? null, entrypoint: parent?.entrypoint ?? null,
+        workdir: parent?.workdir ?? null, healthcheck: parent?.healthcheck ?? null,
+      });
       info.stages.push({ image, as: m[3] || null });
       info.froms.push(image);
       continue;
     }
-    if ((m = /^EXPOSE\s+(.+)$/i.exec(line))) { for (const p of m[1].split(/\s+/)) if (/^\d+$/.test(p)) info.expose.push(Number(p)); continue; }
-    if ((m = /^CMD\s+(.+)$/i.exec(line))) { info.cmd = parseJsonArray(m[1]); continue; }
-    if ((m = /^ENTRYPOINT\s+(.+)$/i.exec(line))) { info.entrypoint = parseJsonArray(m[1]); continue; }
-    if ((m = /^WORKDIR\s+(.+)$/i.exec(line))) { info.workdir = expand(m[1].trim()); continue; }
-    if ((m = /^ENV\s+(.+)$/i.exec(line))) {
-      for (const part of m[1].split(/\s+/)) {
-        const kv = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(part);
-        if (kv) info.envKeys.push(kv[1]);
+    if ((m = /^EXPOSE\s+(.+)$/i.exec(line))) {
+      for (const token of expand(m[1]).split(/\s+/)) {
+        const port = /^(\d+)(?:\/tcp)?$/i.exec(token);
+        if (port) info.expose.push(Number(port[1]));
       }
       continue;
     }
+    if ((m = /^CMD\s+(.+)$/i.exec(line))) { info.cmd = parseJsonArray(m[1]); ownCmd = true; continue; }
+    if ((m = /^ENTRYPOINT\s+(.+)$/i.exec(line))) {
+      info.entrypoint = parseJsonArray(m[1]);
+      if (!ownCmd) info.cmd = null;
+      continue;
+    }
+    if ((m = /^WORKDIR\s+(.+)$/i.exec(line))) { info.workdir = expand(m[1].trim()); continue; }
+    if ((m = /^ENV\s+(.+)$/i.exec(line))) {
+      const values = m[1].replace(/^([A-Za-z_]\w*)\s+/, '$1=');
+      for (const part of values.split(/\s+/)) {
+        const kv = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)/.exec(part);
+        if (kv) {
+          // 只要环境变量名和 EXPOSE 可用的数值。避免在报告里展开秘密或递归替换长文本。
+          const value = expand(kv[2].replace(/^["']|["']$/g, ''));
+          env.set(kv[1], /^\d{1,5}$/.test(value) ? value : null);
+        }
+      }
+      continue;
+    }
+    if (/^HEALTHCHECK\s+NONE$/i.test(line)) { info.healthcheck = null; continue; }
     if ((m = /^HEALTHCHECK\b.*?\bCMD\b(.+)$/i.exec(line))) {
       // 取 URL 的 pathname：http://127.0.0.1:5320/health → /health
       const url = /https?:\/\/[^\s"'\\]+/.exec(m[1]);
@@ -297,7 +345,8 @@ function parseDockerfile(text) {
   for (const key of ['apt', 'apk', 'yum']) info.systemByManager[key] = [...new Set(info.systemByManager[key])];
   info.systemPackages = [...new Set(info.systemPackages)];
   info.pipPackages = [...new Set(info.pipPackages)];
-  info.baseImage = info.froms.length ? info.froms[info.froms.length - 1] : null;
+  info.envKeys = [...env.keys()];
+  info.baseImage ??= null;
   return info;
 }
 function parseJsonArray(text) {
@@ -441,17 +490,30 @@ async function detectEcosystems(root, inventoryResult) {
       if (manifest.ecosystem === 'node') {
         const pkg = JSON.parse(text);
         packages = [...Object.keys(pkg.dependencies || {}), ...Object.keys(pkg.devDependencies || {})];
+        if (manifest.file === 'package.json') {
+          const deps = { ...pkg.dependencies, ...pkg.devDependencies, ...pkg.optionalDependencies };
+          eco.needsSource = Boolean(pkg.workspaces)
+            || ['binding.gyp', '.npmrc'].some((name) => inventoryResult.files.includes(path.join(root, name)))
+            || Object.values(deps).some((spec) => /^(?:file:|link:|workspace:|\.\.?\/)/.test(spec))
+            || Object.keys(pkg.scripts || {}).some((key) => /^(preinstall|install|postinstall|prepublish|preprepare|prepare|postprepare)$/.test(key));
+        }
         parsed = true;
         if (pkg.workspaces) note = '检测到 workspaces（monorepo）';
       } else if (manifest.ecosystem === 'python') {
-        if (manifest.kind === 'requirements.txt' || /^requirements.*\.txt$/i.test(manifest.kind)) packages = parseRequirements(text);
-        else if (manifest.kind === 'Pipfile') packages = parsePipfile(text);
+        if (/^requirements.*\.txt$/i.test(manifest.kind)) {
+          packages = parseRequirements(text);
+          // 约束、递归清单和本地包依赖完整源码树。纯版本约束可单独缓存安装层。
+          if (manifest.file === 'requirements.txt') {
+            eco.needsSource = text.split(/\r?\n/).some((line) => /^\s*(?:-|\.|\/)|[/\\@]|\.(?:whl|tar\.gz|zip)\b/.test(line.split('#')[0]));
+          }
+        } else if (manifest.kind === 'Pipfile') packages = parsePipfile(text);
         else if (manifest.kind === 'pyproject.toml') packages = parsePyproject(text);
-        else if (manifest.kind === 'environment.yml') packages = parseEnvironmentYml(text);
+        else if (/^environment\.ya?ml$/.test(manifest.kind)) packages = parseEnvironmentYml(text);
         else if (manifest.kind === 'setup.py') packages = parseSetupPy(text);
         parsed = packages.length > 0 || ['requirements.txt', 'Pipfile', 'pyproject.toml'].includes(manifest.kind);
         if (!parsed) note = `${manifest.kind} 里没解析出依赖`;
       } else if (manifest.ecosystem === 'go') {
+        if (manifest.file === 'go.mod') eco.needsSource = /=>\s+\.\.?\//.test(text);
         // 依赖：require 块/单行里的模块路径；模块名本身不是依赖
         const requires = [...text.matchAll(/^\s*(?:require\s+)?([A-Za-z0-9_.\-]+\.[A-Za-z]{2,}\/[^\s]+)\s+v[0-9]/gm)].map((m) => m[1]);
         packages = [...new Set(requires)];
@@ -489,18 +551,18 @@ async function detectEcosystems(root, inventoryResult) {
  * @param {string} sourceDir 已解包的源码目录
  * @returns {Promise<object>} 分析报告（facts 由 scanSource 从这里推导）
  */
-export async function analyzeProject(sourceDir) {
+export async function analyzeProject(sourceDir, options = {}) {
   const info = await stat(sourceDir).catch(() => null);
   if (!info?.isDirectory()) throw new Error(`不是目录：${sourceDir}`);
 
-  const inventoryResult = await inventory(sourceDir);
+  const inventoryResult = await inventory(sourceDir, options);
   const { files, manifests, byLanguage, byKind, skipped } = inventoryResult;
 
   // Dockerfile / compose / scripts
   const dockerfiles = [];
   for (const file of files) {
     const base = path.basename(file);
-    if (!/^dockerfile(\..+)?$/i.test(base) && base !== 'Containerfile') continue;
+    if (/\.dockerignore$/i.test(base) || (!/^dockerfile(\..+)?$/i.test(base) && base !== 'Containerfile')) continue;
     const text = await readFile(file, 'utf8').catch(() => '');
     dockerfiles.push({ file: relative(sourceDir, file), ...parseDockerfile(text), text });
   }
@@ -666,7 +728,9 @@ export async function analyzeProject(sourceDir) {
     files: { total: files.length, byKind, byLanguage, skipped: Object.fromEntries(skipped) },
     ecosystems,
     dependencies: {
-      python: { packages: python.packages, manifests: python.manifests.map((m) => m.file) },
+      node: { needsSource: Boolean(nodeEco?.needsSource) },
+      go: { needsSource: Boolean(ecosystems.find((eco) => eco.id === 'go')?.needsSource) },
+      python: { packages: [...new Set(python.packages)], manifests: python.manifests.map((m) => m.file), needsSource: Boolean(python.needsSource) },
       frontend: { packages: nodeSplit.frontend, source: nodeSplit.frontend.length ? 'package.json 依赖（前端包/构建工具）' : '' },
       backend: {
         packages: backendPackages,

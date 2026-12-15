@@ -2,20 +2,9 @@
 // 全程只读用户源码（复制到临时上下文），不往用户目录写任何东西。
 import path from 'node:path';
 import net from 'node:net';
-import { readFile, stat } from 'node:fs/promises';
-import { runCommand, docker } from '../runtime.mjs';
-import { tmpdir } from 'node:os';
+import { runCommand as run } from '../runtime.mjs';
+import { randomUUID } from 'node:crypto';
 
-// runCommand 要求一个日志文件；这里统一落到系统临时目录
-let logFile = null;
-async function logPath() {
-  if (!logFile) {
-    const { mkdtemp } = await import('node:fs/promises');
-    logFile = path.join(await mkdtemp(path.join(tmpdir(), 'tc-build-log-')), 'build.log');
-  }
-  return logFile;
-}
-const run = async (args) => runCommand({ ...args, logFile: await logPath() });
 import { renderDockerfile, stageContext, detectLockfiles } from './dockerfile.mjs';
 
 /** 找一个空闲的宿主端口给冒烟用。 */
@@ -33,11 +22,12 @@ function freePort() {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // 供中断使用：记住正在跑的容器与临时上下文，Ctrl+C 时能清干净
-const active = { container: null, cleanup: null, child: null };
+const active = { container: null, cleanup: null, child: null, controller: null, testImage: null };
 export const activeResources = () => ({ ...active });
 
 /** 中断时调用：停掉容器、删临时上下文。幂等，可以重复调用。 */
 export async function abortBuild() {
+  active.controller?.abort();
   // 先杀掉还在跑的 docker build，否则中断后它会在后台继续占资源
   if (active.child) {
     try { active.child.kill('SIGTERM'); } catch { /* 已经退出 */ }
@@ -46,6 +36,10 @@ export async function abortBuild() {
   if (active.container) {
     await run({ command: 'docker', args: ['rm', '-f', active.container], timeoutMs: 30000 }).catch(() => {});
     active.container = null;
+  }
+  if (active.testImage) {
+    await run({ command: 'docker', args: ['image', 'rm', active.testImage], timeoutMs: 30000 }).catch(() => {});
+    active.testImage = null;
   }
   if (active.cleanup) {
     await active.cleanup().catch(() => {});
@@ -73,7 +67,8 @@ async function probeHttp(url, timeoutMs, checkState = null) {
     nextCheck = checked.nextCheck;
     if (checked.exited) return checked.exited;
     try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(2000) });
+      const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(2000) });
+      await response.body?.cancel();
       if (response.status < 400) return { ok: true, status: response.status };
       lastError = `HTTP ${response.status}`;
     } catch (error) {
@@ -108,13 +103,38 @@ async function probeTcp(port, timeoutMs, checkState = null) {
  * 构建 + 冒烟 + 测试。
  * @returns {Promise<object>} 报告
  */
-export async function buildImage({ plan, onLog = () => {}, envFile = null, skipSmoke = false, noCache = false }) {
-  const log = (message) => onLog(message);
-  // env 文件只用于运行时注入：先确认它真的存在、是文件，避免 docker run 才报错
-  if (envFile) {
-    const info = await stat(envFile).catch(() => null);
-    if (!info?.isFile()) throw new Error(`env 文件不存在或不是文件：${envFile}`);
+export async function buildImage(options) {
+  if (active.controller) throw new Error('已有构建正在进行，请等待任务完成');
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  options.signal?.throwIfAborted();
+  options.signal?.addEventListener('abort', cancel, { once: true });
+  active.controller = controller;
+  try {
+    return await executeBuild({ ...options, signal: controller.signal });
+  } finally {
+    options.signal?.removeEventListener('abort', cancel);
+    active.controller = null;
+    active.child = null;
   }
+}
+
+async function executeBuild({ plan, onLog = () => {}, envFile = null, skipSmoke = false, noCache = false, signal }) {
+  const checkedRun = async (args, timeoutMs) => {
+    signal.throwIfAborted();
+    let child;
+    try {
+      const result = await run({ command: 'docker', args, timeoutMs, onChild: (value) => {
+        child = value;
+        active.child = value;
+      } });
+      signal.throwIfAborted();
+      return result;
+    } finally {
+      if (active.child === child) active.child = null;
+    }
+  };
+  const log = (message) => onLog(message);
   const tag = String(plan.value('tag'));
   const port = Number(plan.value('port'));
   const healthPath = plan.value('healthPath');
@@ -126,24 +146,20 @@ export async function buildImage({ plan, onLog = () => {}, envFile = null, skipS
 
   // ① 准备构建上下文（复制源码到临时目录，写 Dockerfile）
   // 没有 Dockerfile 时按「栈根」构建：根目录没标记、栈在子目录里时，只用子目录做上下文
-  const buildRoot = plan.hasDockerfile ? plan.sourceDir : (plan.stackRoot ? path.join(plan.sourceDir, plan.stackRoot) : plan.sourceDir);
-  let staged;
-  const lockfiles = await detectLockfiles(buildRoot);
+  const buildRoot = path.join(plan.sourceDir, plan.stackRoot || '');
+  let dockerfileText;
   if (plan.hasDockerfile) {
     log('用源码里已有的 Dockerfile');
-    staged = await stageContext({
-      sourceDir: plan.sourceDir,
-      dockerfileText: await readFile(path.join(plan.sourceDir, 'Dockerfile'), 'utf8'),
-    });
-    staged.dockerfilePath = path.join(staged.context, 'Dockerfile.auto');
-    step('准备上下文', 'ok', '沿用源码里的 Dockerfile');
   } else {
-    const text = renderDockerfile(plan, { lockfiles });
+    dockerfileText = renderDockerfile(plan, { lockfiles: await detectLockfiles(buildRoot) });
     log(`源码里没有 Dockerfile，按扫描结果生成一个${plan.stackRoot ? `（构建子目录 ${plan.stackRoot}）` : ''}`);
-    staged = await stageContext({ sourceDir: buildRoot, dockerfileText: text });
-    report.dockerfile = text;
-    step('准备上下文', 'ok', '自动生成 Dockerfile');
+    report.dockerfile = dockerfileText;
   }
+  signal.throwIfAborted();
+  const staged = await stageContext({ sourceDir: buildRoot, dockerfileText, envFile, excludeDirs: plan.excludeDirs });
+  report.notes = [...(plan.notes || []), ...(staged.notes || [])];
+  for (const note of staged.notes || []) log(note);
+  step('准备上下文', 'ok', plan.hasDockerfile ? '沿用源码里的 Dockerfile' : '自动生成 Dockerfile');
 
   active.cleanup = staged.cleanup;
   try {
@@ -151,25 +167,13 @@ export async function buildImage({ plan, onLog = () => {}, envFile = null, skipS
     log(`docker build → ${tag}（${platform}）`);
     const buildStarted = Date.now();
     const buildArgs = ['build', '--platform', platform, ...(noCache ? ['--no-cache'] : []), '-f', staged.dockerfilePath, '-t', tag, staged.context];
-    let buildResult = await run({
-      command: 'docker',
-      args: buildArgs,
-      timeoutMs: 3600_000,
-      onChild: (child) => { active.child = child; },
-    });
-    active.child = null;
+    let buildResult = await checkedRun(buildArgs, 3600_000);
     // 拉基础镜像偶发网络抖动（registry EOF / timeout / 429）：自动重试一次，避免一次抖动就整轮失败
     const TRANSIENT = /failed to do request|unexpected EOF|i\/o timeout|TLS handshake timeout|connection reset|429 Too Many Requests|502 Bad Gateway|503 Service Unavailable/i;
     if (buildResult.code !== 0 && !noCache && TRANSIENT.test(buildResult.tail || '')) {
       log('拉取基础镜像时网络抖动，2 秒后自动重试一次 docker build…');
       await sleep(2000);
-      buildResult = await run({
-        command: 'docker',
-        args: buildArgs,
-        timeoutMs: 3600_000,
-        onChild: (child) => { active.child = child; },
-      });
-      active.child = null;
+      buildResult = await checkedRun(buildArgs, 3600_000);
     }
     report.buildLog = (buildResult.tail || '').split('\n').slice(-40).join('\n');
     if (buildResult.code !== 0) {
@@ -180,8 +184,12 @@ export async function buildImage({ plan, onLog = () => {}, envFile = null, skipS
       return report;
     }
     const buildMs = Date.now() - buildStarted;
-    const inspect = await run({ command: 'docker', args: ['image', 'inspect', '--format', '{{.Id}}|{{.Size}}', tag], timeoutMs: 30000 });
-    const [imageId, size] = inspect.tail.trim().split('|');
+    const inspect = await checkedRun(['image', 'inspect', '--format', '{{.Id}}|{{.Size}}|{{.Os}}/{{.Architecture}}', tag], 30000);
+    const [imageId, size, actualPlatform] = inspect.tail.trim().split('\n').at(-1).split('|');
+    if (inspect.code !== 0 || !imageId?.startsWith('sha256:') || !Number.isFinite(Number(size)) || actualPlatform !== platform) {
+      step('构建镜像', 'failed', '构建结果与指定平台不符或无法核验本地镜像');
+      return { ...report, ok: false, failedAt: 'build', nextSteps: ['检查 docker image inspect 结果与 --platform 参数，确认镜像已加载到本地'] };
+    }
     Object.assign(report, { imageId, sizeBytes: Number(size), buildMs });
     step('构建镜像', 'ok', `${String(imageId).slice(0, 19)} · ${(Number(size) / 1024 ** 2).toFixed(0)} MB · ${(buildMs / 1000).toFixed(1)}s`);
     log(`构建完成：${String(imageId).slice(0, 19)}，${(Number(size) / 1024 ** 2).toFixed(0)} MB`);
@@ -200,13 +208,22 @@ export async function buildImage({ plan, onLog = () => {}, envFile = null, skipS
     active.container = container;
     // 不加 --rm：容器如果启动即退出，日志还要留着给人看。
     // 清理统一放在 finally 里。
-    const runArgs = ['run', '-d', '--name', container, '-p', `${hostPort}:${port}`];
+    const runArgs = ['run', '-d', '--name', container, '-p', `127.0.0.1:${hostPort}:${port}`];
     // 运行时环境变量：只在冒烟容器里注入，绝不写进镜像
     if (envFile) runArgs.push('--env-file', envFile);
-    await docker([...runArgs, tag], { timeoutMs: 120000 });
     try {
+      const launched = await checkedRun([...runArgs, '--platform', platform, imageId], 120000);
+      if (launched.code !== 0) {
+        step('冒烟检查', 'failed', '容器启动失败');
+        return { ...report, ok: false, failedAt: 'smoke', containerLog: launched.tail,
+          smoke: { ok: false, target: healthPath || `tcp:${port}`, detail: 'docker run 失败' },
+          nextSteps: ['检查容器入口、运行参数和端口映射后重试'] };
+      }
       const readState = async () => {
-        const state = await run({ command: 'docker', args: ['inspect', '--format', '{{.State.Status}}|{{.State.ExitCode}}|{{.State.Error}}', container], timeoutMs: 30000 }).catch(() => ({ code: 1, tail: '' }));
+        signal.throwIfAborted();
+        const args = ['inspect', '--format', '{{.State.Status}}|{{.State.ExitCode}}|{{.State.Error}}', container];
+        let state = await checkedRun(args, 30000);
+        if (state.code !== 0) state = await checkedRun(args, 30000);
         if (state.code !== 0) return null;
         const [status, exitCode, stateError] = String(state.tail || '').trim().split('|');
         return { status, exitCode: Number(exitCode), error: stateError || null };
@@ -225,10 +242,10 @@ export async function buildImage({ plan, onLog = () => {}, envFile = null, skipS
         return false;
       };
       const portListening = async () => {
-        const execResult = await run({ command: 'docker', args: ['exec', container, 'sh', '-c', LISTEN_CMD], timeoutMs: 15000 }).catch(() => ({ code: 1, tail: '' }));
+        const execResult = await checkedRun(['exec', container, 'sh', '-c', LISTEN_CMD], 15000);
         if (execResult.code === 0) return parseListen(execResult.tail);
         // exec 失败（容器里没有 sh、或 exec 受限）：换一个同镜像的临时容器共享网络命名空间来读
-        const helper = await run({ command: 'docker', args: ['run', '--rm', '--network', `container:${container}`, tag, 'sh', '-c', LISTEN_CMD], timeoutMs: 30000 }).catch(() => ({ code: 1, tail: '' }));
+        const helper = await checkedRun(['run', '--rm', '--platform', platform, '--network', `container:${container}`, '--entrypoint', 'sh', imageId, '-c', LISTEN_CMD], 30000);
         if (helper.code === 0) return parseListen(helper.tail);
         return null;
       };
@@ -271,8 +288,9 @@ export async function buildImage({ plan, onLog = () => {}, envFile = null, skipS
         // execUnsupported 时：轮询了 8 秒容器仍在跑，按通过处理（这是能拿到的最好证据），并在 detail 里说明
         if (probe.ok && execUnsupported) probe.weak = true;
       }
+      signal.throwIfAborted();
       const smokeDetail = probe.ok
-        ? (healthPath ? `HTTP ${probe.status ?? 'ok'}` : (probe.weak ? 'TCP 端口可达（未能读取容器内监听表，仅确认容器在运行）' : 'HTTP ok'))
+        ? (healthPath ? `HTTP ${probe.status ?? 'ok'}` : (probe.weak ? 'TCP 端口可达（未能读取容器内监听表，仅确认容器在运行）' : 'TCP 端口可达（已确认容器监听）'))
         : probe.error;
       report.smoke = { ok: probe.ok, target: healthPath || `tcp:${port}`, detail: smokeDetail, ...(probe.weak ? { weak: true } : {}) };
       if (probe.ok) {
@@ -297,7 +315,7 @@ export async function buildImage({ plan, onLog = () => {}, envFile = null, skipS
         log('容器日志：');
         const text = String(logs.tail || '');
         // 认出常见的「缺配置」模式，直接告诉用户该补什么
-        const missingEnv = /缺(?:少)?以下环境变量|以下环境变量必须填写[：:]\s*([A-Z0-9_,、\s]+)|required env(?:ironment)? var(?:iable)?s?:?\s*([A-Z0-9_,\s]+)|Missing required environment variable:?\s*([A-Z0-9_]+)/i.exec(text);
+        const missingEnv = /(?:缺(?:少)?以下环境变量|以下环境变量必须填写)[：:]\s*([A-Z0-9_,、\s]+)|required env(?:ironment)? var(?:iable)?s?:?\s*([A-Z0-9_,\s]+)|Missing required environment variable:?\s*([A-Z0-9_]+)/i.exec(text);
         if (missingEnv) {
           const names = (missingEnv[1] || missingEnv[2] || missingEnv[3] || '').split(/[,，、\s]+/).filter(Boolean);
           report.missingEnv = names;
@@ -335,12 +353,37 @@ export async function buildImage({ plan, onLog = () => {}, envFile = null, skipS
     // ④ 跑测试（可选）
     if (testCommand) {
       log(`跑测试：${testCommand}`);
-      const testArgs = ['run', '--rm'];
-      // 测试容器和冒烟容器一样，运行时才注入 env 文件；镜像里绝不带值
-      if (envFile) testArgs.push('--env-file', envFile);
-      testArgs.push(tag, 'sh', '-c', testCommand);
-      const testResult = await run({ command: 'docker', args: testArgs, timeoutMs: 1800_000 });
-      report.test = { command: testCommand, code: testResult.code, tail: (testResult.tail || '').split('\n').slice(-30).join('\n') };
+      // 纯 Go 运行镜像只有产物。单测必须使用同一次构建的源码及 Go 工具链。
+      const builder = !plan.hasDockerfile && plan.stack === 'go';
+      const testImage = builder ? `tc-test-build-${randomUUID()}:local` : imageId;
+      const name = `tc-test-${randomUUID()}`;
+      let testResult;
+      try {
+        if (builder) {
+          active.testImage = testImage;
+          const built = await checkedRun(['build', '--platform', platform, ...(noCache ? ['--no-cache'] : []), '--target', 'build',
+            '-f', staged.dockerfilePath, '-t', testImage, staged.context], 3600_000);
+          if (built.code !== 0) {
+            step('运行测试', 'failed', '准备 Go 测试阶段失败');
+            return { ...report, ok: false, failedAt: 'test', test: { stage: 'build', code: built.code, tail: built.tail },
+              nextSteps: ['检查 Go 构建阶段和依赖，测试尚未执行'] };
+          }
+        }
+        active.container = name;
+        const args = ['run', '--rm', '--name', name, '--platform', platform, '--entrypoint', 'sh'];
+        if (envFile) args.push('--env-file', envFile);
+        testResult = await checkedRun([...args, testImage, '-c', testCommand], 1800_000);
+      } finally {
+        if (active.container === name && (!testResult || testResult.killed || testResult.code === null)) {
+          await run({ command: 'docker', args: ['rm', '-f', name], timeoutMs: 30000 });
+        }
+        active.container = null;
+        if (builder && active.testImage) {
+          await run({ command: 'docker', args: ['image', 'rm', testImage], timeoutMs: 30000 });
+          active.testImage = null;
+        }
+      }
+      report.test = { stage: builder ? 'build' : 'runtime', command: testCommand, code: testResult.code, tail: (testResult.tail || '').split('\n').slice(-30).join('\n') };
       if (testResult.code === 0) {
         step('运行测试', 'ok', testCommand);
         log('测试通过');
@@ -362,7 +405,6 @@ export async function buildImage({ plan, onLog = () => {}, envFile = null, skipS
   } finally {
     active.cleanup = null;
     await staged.cleanup?.();
-    if (logFile) await (await import('node:fs/promises')).rm(path.dirname(logFile), { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -377,7 +419,7 @@ export function renderReport(report, { color = false } = {}) {
     lines.push(`镜像：${report.tag}（${String(report.imageId).slice(0, 19)}）`);
     lines.push(`大小：${(report.sizeBytes / 1024 ** 2).toFixed(0)} MB · 平台：${report.platform}`);
     lines.push(`耗时：${((report.totalMs || 0) / 1000).toFixed(1)}s（构建 ${((report.buildMs || 0) / 1000).toFixed(1)}s）`);
-    lines.push(`冒烟：${report.smoke?.target} → ${report.smoke?.detail}`);
+    if (report.smoke) lines.push(`冒烟：${report.smoke.target} → ${report.smoke.detail}`);
   } else {
     lines.push(paint((t) => `\u001b[31m${t}\u001b[0m`, `未通过：卡在「${report.failedAt}」`));
     if (report.containerState?.status === 'exited') {

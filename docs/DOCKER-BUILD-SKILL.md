@@ -1,9 +1,6 @@
 # docker-build 技能交付说明
 
-> 给一个代码目录或压缩包 → 扫描 → 逐项确认/覆盖 → 构建镜像 → 起容器冒烟 → 跑测试 → 失败停下询问。
-> 可作为 agent 技能装到 **Gemini CLI / Codex CLI / Claude Code / DeepSeek Harness**，也可直接用 CLI 或 Web 界面。
->
-> 交互要点：**所有字段都可人工修改**（防扫描误判）；**语言支持多种**（如 `Node.js + Python`）；**依赖分前端/后端两个可折叠面板**，点开可查看、增删、确认全部。
+安装后使用同一套扫描与构建工具。交互确认、命令行和本机 Web 都围绕一个选定的服务。安装器只更新工具管理的文件，保留用户附加文件。卸载后若仍有个人文件，重新安装前请先核对保留的同名目录。
 
 ## 1. 交付物
 
@@ -13,7 +10,7 @@
 | 跨平台启动器模板 | `bin/tc-launcher.mjs` | 安装后生成 `<技能目录>/bin/tc`（Node，macOS/Linux）与 `bin/tc.cmd`（Windows） |
 | 安装器 | `bin/install-skill.mjs` | 把技能装到 `~/.claude/skills`、`~/.codex/skills`、`~/.gemini/skills`、`~/.agents/skills`；支持 `--host`、`--remove`（`--skill docker-build` 兼容写法） |
 | CLI | `bin/toolchain.mjs` → `src/imagebuild/cli.mjs` | `tc build`（交互式/非交互式）、`tc build-serve`（Web） |
-| 扫描/规划/构建 | `src/imagebuild/{analyze,scan,plan,dockerfile,build,web}.mjs` | 项目盘点 → 计划 → Dockerfile → 构建 → 冒烟 → 测试 |
+| 扫描/规划/构建 | `src/imagebuild/{analyze,scan,plan,python,dockerfile,build,cli,web}.mjs` | 项目盘点 → 计划 → Dockerfile → 构建 → 冒烟 → 测试 |
 | 审计与测试 | `scripts/audit-skill.mjs`、`tests/imagebuild*.test.mjs`、`tests/build-web.test.mjs`、`tests/skill-packaging.test.mjs`、`tests/skill-portability.test.mjs` | 交付前自检 |
 | 示例 | `examples/hello-api` | 最小 Node 示例，用于验证扫描/构建 |
 | 宿主适配说明 | [HOSTS.md](HOSTS.md) | 四个宿主的目录、差异、验证步骤 |
@@ -73,64 +70,36 @@ node bin/install-skill.mjs --remove
 
 ## 4. 交互使用
 
-### 4.1 直接 CLI（人在终端里）
+### 4.1 CLI
 
-```bash
-tc build ./my-service            # 交互式：扫描 → 逐项确认/覆盖 → 构建 → 冒烟 → 测试 → 失败决策
-tc build ./my-service --dry-run  # 只扫描看计划，不构建
+```sh
+tc build ./repo --dry-run --json
+tc build ./repo --service api --dry-run --json
+tc build ./repo --service api
 ```
 
-交互式第一轮逐项显示**自动推断值、来源与可覆盖提示**：6 个关键字段（基础镜像/启动命令/端口/健康检查/平台/镜像名）+ `confirm`/`missing`；健康检查若有多个候选会全部列出（可输编号/路径/`none` 用 TCP）。随后会问「还要逐项查看/修改其它字段吗」，选 y 可逐项改**语言、前端/后端依赖、Python/系统依赖、环境变量、测试命令、扫描覆盖等全部字段**；非交互用 `--set key=value` 可覆盖任意字段。失败后停下询问：
+先检查 `services` 和 `needsService`。终端可按编号或目录选择服务，根服务用 `.`。更换源码路径后重新扫描。确认关键参数和 `healthCandidates`，可选继续逐项修改适用字段。自带 Dockerfile 时以项目文件为准。
 
-- 冒烟失败（缺 env）：给 env 文件重试（`KEY=VALUE`，不进镜像）
-- 冒烟失败：改健康路径重试 / 忽略探活继续跑测试（`--skip-smoke`，测试照跑）/ 结束
-- 构建失败：`--no-cache` 重试 / 结束
-- 测试失败：保留失败结束
+### 4.2 非交互
 
-`Ctrl+C` 随时中断：退出码 130，停容器、杀 `docker build`、删临时上下文。
-
-### 4.2 非交互 / agent 协议
-
-`--json` 模式**不交互**（stdout 只有 JSON，人读信息走 stderr）：
-
-```bash
-tc build <路径> --dry-run --json               # 拿结构化计划（items/groups/healthCandidates/overridable/coverage）
-tc build <路径> --yes --port 5320 --tag svc:1  # 用确认后的值构建
-tc build <路径> --yes --json                   # 构建结果 JSON；缺必填时退出码 2 + {ok:false,error:"NEED_INPUT",...}
+```sh
+tc build ./repo --service api --platform linux/arm64 --health /health \
+  --tag demo:1 --runtime-env-file ../runtime.env --yes --json --save demo.tar
 ```
 
-关键字段可用参数覆盖：`--base`（基础镜像）、`--start`（启动命令）、`--port`、`--health`（候选路径或 `none`）、`--platform`、`--tag`；运行时变量用 `--runtime-env-file <env 文件>`（`--env-file` 为兼容别名，但 Node 20+ 会先校验它）；其它：`--install`、`--compile`、`--test`、`--env`（变量名）、`--skip-smoke`、`--no-cache`、`--save f.tar`、`--rm`。
+`--json` 不交互。只预览用 `--dry-run`，真正构建要传 `--yes`。未选服务、缺必填或未确认执行时退出码为 2，返回 `NEED_INPUT`。未知参数、无效格式或缺值会阻止执行。`--set key=value` 可重复。检查 `items[].effect` 和 `ignoredOverrides`，特别是系统包、Python 清单与项目自带 Dockerfile 的优先级。完整字段见[技能协议](../skills/docker-build/SKILL.md)。
 
-**任意字段覆盖**：`--set key=value`（可重复）可改语言 `stackLabel`、`frontendDeps`、`backendPackages`、`pythonPackages`、`systemPackages`、`envNames`、`scanCoverage`、`backendDeps`、`source`（换源码重扫）等；高频快捷参数：`--languages`、`--frontend-deps`、`--backend-packages`、`--python-packages`、`--system-packages`。人工改过的 `pythonPackages`/`systemPackages` 会成为 Dockerfile 安装依据（见 `references/stacks.md`）。
+### 4.3 本机 Web
 
-失败 → 重跑参数对照、JSON 字段契约、退出码（0/2/3/130/1）见 `SKILL.md` 与 `references/failure-playbook.md`。
-
-### 4.3 Web 界面
-
-```bash
-tc build-serve            # 默认 http://127.0.0.1:4820
-tc build-serve --port 4830
-```
-
-- 输入：填本机路径，或**在浏览器上传压缩包**（`.zip/.tar/.tar.gz/.tgz/.tar.bz2/.tar.xz`，上限 512MB，落临时目录，任务链结束或 2 小时过期清理）
-- 确认页：按 7 个模块分组；**所有字段都是可编辑输入框**（只提交与扫描结果不同的字段）；**语言**为多选 chips + 可编辑文本（`Node.js + Python`）；**依赖环境**拆成可折叠的「前端依赖 / 后端依赖」面板（点开查看、增删、确认全部）；健康检查候选可点选；平台为下拉；改「源码」后按新路径重新扫描；显示扫描覆盖与未解析项
-- 构建：实时日志 + 步骤状态；失败决策按钮（注入 env / 改健康路径 / 跳过探活继续 / 结束）；「中断」按钮（停容器、杀构建、删上下文）
-- 只监听 `127.0.0.1` 且校验本机 Origin；任务表在内存、日志走 SSE；接口：`/api/plan`、`/api/build`、`/api/upload`、`/api/jobs/:id`、`/api/jobs/:id/events|cancel|decide`
+运行 `tc build-serve` 后在浏览器打开返回的本机地址。可填写路径或上传压缩包，切换服务会重扫。依赖面板可折叠，补齐参数后重新校验按钮状态。构建或清理时拒绝其它任务。保持参数重试保留原 HTTP 路径，修改健康检查、无缓存重试和补 env 文件是独立操作。取消、成功或结束会释放上传包。需要复用同一压缩包时应重新上传。
 
 ## 5. 故障恢复
 
-| 现象 | 怎么处理 |
-| --- | --- |
-| 构建失败 | 看 `buildLogTail` 与自动生成的 `dockerfile`（JSON 里都有）；按提示改 `--base/--install/--compile`，或 `--no-cache` 重试 |
-| 冒烟失败 · 容器退出 | 看 `containerState.exitCode` 与容器日志；补 `--runtime-env-file`、修 `--start` |
-| 冒烟失败 · 容器在跑但不通 | 从 `healthCandidates` 换路径（`--health`）或 `--health none`；核对 `--port` |
-| 测试失败 | 原样保留；修代码或换 `--test`；测试容器会拿到 env 文件里的运行时变量 |
-| 缺环境变量 | 准备 `smoke.env`（`KEY=VALUE`），`--runtime-env-file smoke.env` 重跑；**值不进镜像** |
-| 系统包没装 | Dockerfile 注释会列出无法翻译的包；换同族基础镜像（apt 包配 `--base node:22-bookworm`/`python:3.12-slim`，apk 包配 alpine） |
-| 用户中断 | `Ctrl+C` 后自动清理；直接重新开始即可，不会残留半成品 |
-| 找不到工具链 | 设置 `DOCKER_BUILD_TOOLCHAIN_HOME` 指到本仓库目录（含 `bin/toolchain.mjs`），或把仓库放到项目 `toolchain/`，或重装 |
-| 安装后宿主不识别 | 确认装到了该宿主的 `skills/` 目录（见 HOSTS.md）；Gemini 工作区技能需 `/trust` 工作区；重启会话 |
-| 想卸载 | `node bin/install-skill.mjs --remove`（或 `--remove --host gemini`） |
+- `failedAt=build` 时核对自有 Dockerfile、构建根、忽略规则与依赖命令。自动模板在临时目录生成，不改项目文件。
+- `failedAt=smoke` 时检查监听地址、端口、健康路径、运行时变量和容器退出信息。`--skip-smoke` 只在明确要求时使用。
+- `failedAt=test` 时按 `test.stage` 确认环境。自动 Go 模板在 build 阶段测试，其它测试通常需要运行镜像内的 `sh`。缺少测试命令时会记录跳过。
+- `failedAt=export` 时保留本地镜像与上次成功导出的文件。检查父目录、写入权限和磁盘空间。成功时核对 `export.sha256`。同时传 `--rm` 时仅在导出成功后移除本地标签，`failedAt=cleanup` 时应单独核对标签状态。
+- Ctrl+C 中断构建后检查清理结果。详见[故障手册](../skills/docker-build/references/failure-playbook.md)。
 
 ## 6. 移植到 Gemini CLI / Codex CLI / Claude Code
 
@@ -151,36 +120,27 @@ tc build-serve --port 4830
 要点：
 
 - `SKILL.md` 里不写死宿主专有路径/工具名；命令是普通 shell 命令，`tc` 指技能目录的 `bin/tc`（SKILL 的「运行器：tc 在哪」一节列了四个宿主的目录）。
-- 额外 frontmatter 字段（`when_to_use`、`allowed-tools`）是可选的，不支持的宿主会忽略，不会报错。
+- 触发条件写在 `description` 中，保留 `allowed-tools` 供支持该字段的宿主使用。
 - 三个平台装出来的内容与 DSH 逐字节一致（同一安装器、同一模板、同一 references）。
 
-## 7. 已知边界与处理结论
+## 7. 已知边界
 
-| # | 边界 | 结论 | 实际影响与规避 |
-| --- | --- | --- | --- |
-| ① | 健康检查候选只有规范度最高的进计划字段 | **已修复** | 全部候选作为 `healthCandidates` 进 CLI JSON / Web payload；`扫描` 输出列出候选；CLI 交互可输编号/路径/`none`；Web 可点选；`--health` 可覆盖 |
-| ② | 跨发行版系统包名无法自动翻译 | **部分修复** | ① 扫描到 apt 系统包且无 apk 包时，Node 默认基础镜像自动改用 Debian 系（`node:<N>-bookworm`），apt 包直接安装；② 显式跨族时用常见包名映射（`python3-pip`↔`py3-pip` 等）；③ 映射不了的包不硬装，在 Dockerfile 注释列出。**剩余边界**：小众/发行版特有包仍需用户换同族 `--base` 或自带 Dockerfile |
-| ③ | Web 只接受本机路径，不能浏览器上传 | **已修复** | 新增 `/api/upload`（multipart，落临时目录）与页面文件选择控件；支持 zip/tar/tar.gz/tgz/tar.bz2/tar.xz，上限 512MB，任务链结束/2 小时清理 |
-| ④ | Node 20+ 内置 `--env-file` 与工具参数同名 | **已规避** | 新增规范参数 `--runtime-env-file`；`--env-file` 保留兼容，但路径写错时 Node 会先报 `node: <path>: not found`（退出码 9）——文档已注明 |
-| ⑤ | 只自动生成 Node / Python / Go / 静态站点的 Dockerfile | 保留边界 | Java/Ruby/PHP/Rust/.NET 只识别不生成；`notes` 明确提示，需用户提供 Dockerfile 或 `--base`/`--start` |
-| ⑥ | 不支持 compose/K8s 编排与多服务一键起 | 保留边界 | 本技能止于单镜像 + 单容器冒烟；多服务请用户自行 compose |
-| ⑦ | Web 任务表在内存、无鉴权（仅本机 Origin 校验） | 保留边界 | 单机单用户工具；重启丢任务历史；不要暴露到公网 |
-| ⑧ | 测试命令在构建后的临时容器里跑，不等同完整 CI | 保留边界 | 失败原样报告；复杂集成测试仍由用户 CI 负责 |
-| ⑨ | Docker Hub / 网络瞬态抖动 | 已缓解 | `docker build` 遇 registry EOF / 超时 / 429 等瞬态错误自动重试一次；仍失败按构建失败处理并给出日志。离线环境请先把基础镜像拉到本地 |
+- 自动模板覆盖 Node.js、Python、Go、静态站点。Java、Ruby、PHP、Rust 和 .NET 通过项目自有 Dockerfile 或手工参数构建。详见[模板规则](../skills/docker-build/references/stacks.md)。
+- 每次构建一个服务。涉及共享工作区依赖时请在共同根提供 Dockerfile。没有 Compose 或 Kubernetes 编排。
+- 只对可信源码和压缩包执行构建。临时上下文排除指定 env 文件、链接别名及常见 env 命名，另存副本、其它配置文件和程序自行输出的日志仍需检查。
+- Web 仅供本机单人使用。上传限 512 MiB，未结束的失败任务上传包约两小时后过期。服务重启后任务记录消失。
+- 实际安装仍取决于镜像、网络、依赖源和系统包兼容性。TCP、HTTP 健康检查、项目测试和业务验收分别报告。
 
-## 8. 审计与验证记录
+## 8. 审计与验证
 
-自动审计：`node scripts/audit-skill.mjs`（41 项，8 个维度：结构 / 元数据 / 触发条件 / 安装 / 交互契约 / 错误处理 / 文档 / 可移植性）；审计会检查本机已安装宿主的内容一致性，因此在干净环境先跑一次 `node bin/install-skill.mjs` 再审计。
+在临时 HOME 下模拟四个宿主，不修改用户日常安装。以下为 POSIX shell 示例。
 
-| 验证项 | 结果 |
-| --- | --- |
-| 全量测试 `node --test tests/*.test.mjs` | **83/83 通过**（0 skipped；在 clone 下来的仓库目录内运行；无 Docker 时真实构建用例会自动跳过） |
-| skill 审计 `node scripts/audit-skill.mjs` | **41/41，0 缺口**（安装到四宿主后） |
-| 宿主一致性 | `~/.claude`、`~/.codex`、`~/.gemini`、`~/.agents` 四份逐字节一致（SKILL.md / references / bin/tc / bin/tc.cmd） |
-| CLI 交互 E2E（伪 TTY） | 逐项确认并覆盖关键字段（健康候选编号→`/api/health`、tag、平台）构建成功；选择「逐项修改其它字段」改语言（多语言）/前端依赖/环境变量/测试命令并构建成功；失败后「忽略探活继续」真正重跑并跑测试；缺 env 时给 env 文件重试成功 |
-| Web 交互 E2E（headless Chrome + CDP） | 扫描多语言项目（`Node.js + Python`）→ 语言 chips 点选 Go 成 `Node.js + Python + Go`、展开前端/后端依赖面板（react / express+fastapi+uvicorn / Python 清单）、清空 Python 依赖、改 `装依赖` 为 `echo skip-deps`、改环境变量、点选健康候选 `/api/health`、改 tag 与平台 → 构建成功；Dockerfile 验证人工覆盖生效（`类型：Node.js + Python + Go`、`RUN sh -c "echo skip-deps"`、无 pip/requirements）；**改源码路径**后按新源码重扫（tag 从 `other-web-e2e:1.0.0` 变 `other2-web-e2e:3.0.0`、冒烟 `/health`）；浏览器上传 `.tar.gz`→自动扫描并显示多语言/依赖面板；失败决策面板（retry-env/retry-health/skip-smoke/abort）→跳过探活后重跑并测试通过；「中断」清理；页面 0 异常 |
-| 本仓库自包含验证 | 从 GitHub clone → 临时 HOME 安装四宿主 → 审计 41/41 → 四宿主启动器各自 dry-run 示例成功；仓库零外部依赖（无需 `npm install`）；示例 `examples/hello-api` 的扫描/构建用例通过 |
-| CI（GitHub Actions） | `.github/workflows/ci.yml`：Ubuntu 上预拉 `node:22-alpine` → 全量测试 → 四宿主安装 + 41 项审计 → CLI 冒烟；Ubuntu / macOS / Windows 三平台跑安装 + 审计 + 技能打包/可移植性测试（无需 Docker） |
-| 许可证 | MIT（[LICENSE](../LICENSE)）；`package.json` 声明 `"license": "MIT"` |
-| 浏览器交互 E2E 说明 | 以上 CLI/Web E2E 在完整开发仓库上跑过；本仓库保留同一套引擎与测试（项目专属用例已移除，改为自包含 fixture，`node --test` 可在任意 clone 目录独立运行） |
-| 收尾清理 | 自测镜像、`tc-smoke-*` 容器、临时目录、Docker 构建缓存清理；不动其它项目的镜像/交付包/在用容器 |
+```sh
+(
+  export HOME="$(mktemp -d)"
+  mkdir -p "$HOME/.agents" "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini"
+  node bin/install-skill.mjs && node scripts/audit-skill.mjs
+)
+```
+
+运行 `npm test` 检查回归，运行 `npm run test:images:all` 执行[真实镜像验收](../tests/acceptance/README.md)。离线或 Docker 不可用时，不能用扫描通过代替实际镜像验收。隔离安装审计只核对目录、启动器和协议，不代表已在四款客户端中逐一触发。

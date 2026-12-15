@@ -10,9 +10,9 @@
 
 | 退出码 | 含义 |
 | --- | --- |
-| `0` | 成功（构建 + 冒烟 + 测试通过；`--skip-smoke` 时报告会标 `smokeSkipped`） |
-| `2` | 缺必填信息（`missing` / `NEED_INPUT`），补参数或交互式重跑 |
-| `3` | `failedAt` 是 `build` / `smoke` / `test` 之一 |
+| `0` | 请求完成。查看 `steps` 区分通过与跳过，扫描成功另看 `executable` |
+| `2` | 未确认执行、未选服务或缺必填信息（`missing` / `NEED_INPUT`），补参数或交互式重跑 |
+| `3` | `failedAt` 是 `build` / `smoke` / `test` / `export` / `cleanup` 之一 |
 | `1` | 参数/路径错误（路径不存在、env 文件不存在、镜像名不合法等） |
 | `130` | 用户中断 |
 
@@ -22,9 +22,9 @@
 
 | 日志关键字 | 原因 | 处理 |
 | --- | --- | --- |
-| `COPY failed: ... file does not exist` | 要 COPY 的文件不在上下文里 | 检查锁文件/依赖文件是否真的存在；是否被 `.dockerignore` 排除（工具会合并你的 `.dockerignore`） |
+| `COPY failed: ... file does not exist` | 要 COPY 的文件不在上下文里 | 检查锁文件/依赖文件是否真的存在；是否被 `.dockerignore` 排除。已有 Dockerfile 时项目专用忽略文件优先，自动模板合并项目 `.dockerignore` |
 | `failed to compute cache key` | 上一阶段没有产出被 COPY 的路径 | 常见于没有依赖时 `node_modules` 不存在——生成的 Dockerfile 已用 `mkdir -p` 兜底 |
-| `npm ERR!` / `pip install` 报错 | 依赖装不上（网络、私有源、版本冲突） | 看具体错误；私有源需要底座预装或 `.npmrc`；重试加 `--no-cache` |
+| `npm ERR!` / `pip install` 报错 | 依赖装不上（网络、私有源、版本冲突） | 检查软件源和版本。不要把含凭据的配置复制进镜像。排查缓存时加 `--no-cache` |
 | `no such image` | 基础镜像名错或拉不到 | 确认 `--base`，或需要登录镜像仓库 |
 | `apt-get` / `apk` 报找不到包 | 包名与基础镜像发行版不匹配 | 看 Dockerfile 里「无法自动翻译」注释；换同族 `--base`（apt 包配 bookworm/slim，apk 包配 alpine） |
 | `exec format error` | 平台不匹配 | 用 `--platform` 指定目标机架构 |
@@ -54,25 +54,16 @@
 
 ## 3. 测试失败（failedAt=test）
 
-测试失败就是失败，原样报告，**不要重试成通过、不要把失败写成通过**。
-测试容器会拿到 `--runtime-env-file` 注入的运行时变量（不进镜像）；仍失败时把失败用例与断言错误贴给用户。
+保留失败退出码和断言，处理敏感信息后再展示日志。测试容器与冒烟容器分开，都会收到 `--runtime-env-file`。自动生成的 Go 模板使用 `test.stage=build`，其它测试通过运行镜像中的 `sh -c` 执行。没有 shell、测试源码或工具链时检查项目 Dockerfile 与测试方式。
 
-## 4. 缺必填 / 交互覆盖
+## 4. 确认与覆盖
 
-- `missing` 必须问用户；`confirm` 汇总一次问完（带猜测值与来源）。
-- 关键字段（基础镜像、启动命令、端口、健康检查、平台、镜像名）即使已识别，也可以让用户覆盖：
-  CLI 交互会列出来；非交互用 `--base/--start/--port/--health/--platform/--tag`。
-- **所有字段都能改**（防扫描误判）：语言（多语言 `A + B`）、前端依赖/后端依赖包、Python 依赖、系统依赖、环境变量、装依赖/编译/测试命令、扫描覆盖等；`--set key=value` 可覆盖任意字段，Web 确认页全部为输入框（依赖分前端/后端折叠面板，点开可查看/增删/确认全部）。
-- 健康检查有多个候选时用 `healthCandidates` 展示，用户可选编号/路径/`none`。
-- 有 Dockerfile 时 `--base/--install/--compile/--start` 不生效（计划里有 ⚠ 警告）；要改就改 Dockerfile 或删掉它让工具生成。
+- `NEED_INPUT` 时先看 `services` 和 `blockers`。用 `--service` 选择候选，再补齐 `missing`，把尚未确认的 `confirm` 汇总一次问完。非交互构建需要 `--yes`。
+- 健康检查候选见 `healthCandidates`。Web 保持参数重试会保留原路径。更改健康路径、注入运行配置和无缓存重试是独立操作。
+- `--set key=value` 可重复。先看 `items[].effect` 和 `ignoredOverrides`。已有 Dockerfile 时，底座、安装、编译、启动和依赖安装覆盖均不生效。需要调整这些行为时请核对项目文件。
 
-## 5. 用户中途打断
+## 5. 导出与清理
 
-`Ctrl+C` / `SIGTERM` 后工具会（退出码 130）：
-
-- 停掉冒烟用的容器（`docker rm -f`）
-- 杀掉还在跑的 `docker build` 子进程
-- 删除临时构建上下文
-- 不删已构建出的镜像（除非用户要求，或加 `--rm`）
-
-再次启动是干净的，不会残留半成品状态。
+- `failedAt=export` 时检查父目录、空间、镜像 ID 和标签。工具不会主动清理本地标签。不要用其它镜像替换旧的交付包。
+- `failedAt=cleanup` 时先核对 `export.ok` 和 `export.sha256`，再检查标签是否仍指向已验证的镜像以及是否被其它容器占用。不要按标签强制删除不明镜像。
+- `--rm` 只在前序步骤成功后执行。构建、测试或导出时 Ctrl+C 会中断并清理临时资源。强制结束进程或 Docker 不可用时还需核对临时目录和容器。不要执行全局清理。

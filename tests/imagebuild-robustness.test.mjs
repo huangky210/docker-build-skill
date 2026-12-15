@@ -208,7 +208,7 @@ test('中断（SIGINT）：退出码 130、清理容器与临时上下文、abor
     // abortBuild 幂等
     await abortBuild();
     await abortBuild();
-    assert.deepEqual(activeResources(), { container: null, cleanup: null, child: null });
+    assert.deepEqual(activeResources(), { container: null, cleanup: null, child: null, controller: null, testImage: null });
   } finally {
     child.kill('SIGKILL');
     await new Promise((resolve) => execFile('docker', ['rmi', '-f', tag], { timeout: 60000 }, () => resolve()));

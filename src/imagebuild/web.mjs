@@ -21,6 +21,8 @@ const OVERRIDABLE_KEYS = new Set(FIELDS.map((def) => def.key));
 /** 内存里的任务表。单用户本地工具，不落盘。 */
 const jobs = new Map();
 let seq = 0;
+// 构建引擎跟踪单组进程和容器。扫描可以并发，构建与重试共用同一把锁。
+let activeJob = null;
 
 // 浏览器上传的压缩包：落到独立临时目录，记在内存里；TTL 到期或显式清理时删除。
 const uploads = new Map(); // 临时文件绝对路径 → { dir, name, size, createdAt }
@@ -28,12 +30,23 @@ const UPLOAD_MAX_BYTES = 512 * 1024 * 1024;
 const UPLOAD_TTL_MS = 2 * 60 * 60 * 1000;
 const UPLOAD_EXT = /\.(zip|tar|tar\.gz|tgz|tar\.bz2|tbz2|tar\.xz|txz)$/i;
 
-async function cleanupUploads({ all = false } = {}) {
+async function releaseUpload(target, owner) {
+  // 只清理本服务器创建并登记的临时目录，不删除用户提供的本地路径。
+  const meta = uploads.get(target);
+  if (!meta || meta.owner !== owner) return;
+  await rm(meta.dir, { recursive: true, force: true });
+  uploads.delete(target);
+  for (const job of jobs.values()) {
+    if (job.owner === owner && job.options.path === target) job.closed = true;
+  }
+}
+
+async function cleanupUploads({ all = false, owner } = {}) {
   const now = Date.now();
-  for (const [target, meta] of [...uploads.entries()]) {
+  for (const [target, meta] of uploads) {
+    if ((owner && meta.owner !== owner) || activeJob?.options.path === target) continue;
     if (!all && now - meta.createdAt < UPLOAD_TTL_MS) continue;
-    uploads.delete(target);
-    await rm(meta.dir, { recursive: true, force: true }).catch(() => {});
+    await releaseUpload(target, meta.owner);
   }
 }
 
@@ -84,7 +97,7 @@ function planPayload(plan) {
       key: item.key, label: item.label, group: item.group, groupLabel: item.groupLabel,
       value: item.value, source: item.source,
       status: item.status, required: item.required, overridable: Boolean(item.overridable),
-      keyField: Boolean(item.keyField), desc: item.desc,
+      keyField: Boolean(item.keyField), desc: item.desc, effect: item.effect,
     })),
     groups: plan.groups.map((group) => ({
       id: group.id, label: group.label, desc: group.desc,
@@ -97,6 +110,10 @@ function planPayload(plan) {
     ignoredOverrides: plan.ignoredOverrides || [],
     coverage: plan.coverage || null,
     stackRoot: plan.stackRoot || '',
+    pythonServer: plan.pythonServer || null,
+    service: plan.service || null,
+    services: plan.services || [],
+    needsService: Boolean(plan.needsService),
   };
 }
 
@@ -104,7 +121,7 @@ function planPayload(plan) {
 function overridesFrom(body) {
   const overrides = {};
   for (const [key, value] of Object.entries(body.overrides || {})) {
-    if (OVERRIDABLE_KEYS.has(key) && value !== undefined) overrides[key] = value;
+    if (key !== 'source' && OVERRIDABLE_KEYS.has(key) && value !== undefined) overrides[key] = value;
   }
   return overrides;
 }
@@ -138,6 +155,7 @@ function pushLog(job, line) {
 
 function finish(job, status, report) {
   job.status = status;
+  job.finishedAt = Date.now();
   job.report = report ? reportPayload(report) : null;
   for (const res of job.listeners) {
     res.write(`data: ${JSON.stringify({ done: true, status, report: job.report })}\n\n`);
@@ -146,31 +164,96 @@ function finish(job, status, report) {
   job.listeners.clear();
 }
 
-async function runJob(job, { path: sourcePath, overrides, envFile, skipSmoke, noCache }) {
-  let prepared = null;
+async function runJob(job, build) {
+  const { path: sourcePath, service, overrides, envFile, skipSmoke, noCache } = job.options;
+  const { signal } = job.controller;
+  let prepared, report;
+  let status = 'failed';
+  const noteCleanup = (error) => pushLog(job, `临时文件清理失败：${error.message}`);
   try {
-    prepared = await prepareSource(sourcePath);
-    const scan = await scanSource(prepared.dir);
+    prepared = await prepareSource(sourcePath, { signal });
+    signal.throwIfAborted();
+    const scan = await scanSource(prepared.dir, { service });
+    signal.throwIfAborted();
     const plan = buildPlan({ scan, overrides, sourceLabel: prepared.archive || sourcePath });
+    job.plan = planPayload(plan);
     const blockers = validatePlan(plan);
     if (blockers.length) {
-      finish(job, 'need-input', { ok: false, failedAt: 'plan', steps: [], nextSteps: blockers });
-      return;
+      status = 'need-input';
+      report = { ok: false, failedAt: 'plan', steps: [], nextSteps: blockers };
+    } else {
+      if (plan.service) pushLog(job, `服务目录：${plan.service}`);
+      if (plan.ignoredOverrides?.length) pushLog(job, `以下修改不会生效：${plan.ignoredOverrides.join('、')}`);
+      if (noCache) pushLog(job, '无缓存构建（--no-cache）');
+      pushLog(job, `开始构建 → ${plan.value('tag')}（${plan.value('platform')}）`);
+      report = await build({ plan, envFile, skipSmoke, noCache, signal, onLog: (line) => pushLog(job, line) });
+      status = report.ok ? 'done' : 'failed';
     }
-    job.plan = planPayload(plan);
-    job.planInternal = plan;
-    job.envFile = envFile || null;
-    pushLog(job, `开始构建 → ${plan.value('tag')}（${plan.value('platform')}）`);
-    const report = await buildImage({ plan, envFile: envFile || null, skipSmoke: Boolean(skipSmoke), noCache: Boolean(noCache), onLog: (line) => pushLog(job, line) });
-    if (job.cancelled) { finish(job, 'cancelled', report); return; }
-    finish(job, report.ok ? 'done' : 'failed', report);
   } catch (error) {
-    if (job.cancelled) { finish(job, 'cancelled', null); return; }
-    pushLog(job, `✗ ${error.message}`);
-    finish(job, 'failed', { ok: false, failedAt: 'error', steps: [], nextSteps: [error.message] });
+    if (!signal.aborted) {
+      pushLog(job, `✗ ${error.message}`);
+      report = { ok: false, failedAt: 'error', steps: [], nextSteps: [error.message] };
+    }
   } finally {
-    await prepared?.cleanup?.();
+    job.finishing = true;
+    if (job.aborting) await job.aborting;
+    if (prepared) await prepared.cleanup().catch(noteCleanup);
+    if (signal.aborted) {
+      status = 'cancelled';
+      report = null;
+    }
+    // 失败时保留压缩包用于重试，终态清理后再发送 SSE 完成消息。
+    if (status === 'done' || status === 'cancelled') {
+      await releaseUpload(sourcePath, job.owner).catch(noteCleanup);
+    } else if (uploads.has(sourcePath)) {
+      uploads.get(sourcePath).createdAt = Date.now();
+    }
+    activeJob = null;
+    finish(job, status, report);
   }
+}
+
+async function enqueue(owner, build, res, options, previous) {
+  if (options.envFile && !(await stat(options.envFile).catch(() => null))?.isFile()) {
+    return json(res, 400, { error: `env 文件不存在或不是文件：${options.envFile}` });
+  }
+  // 检查与占用之间不能 await，以免两个请求同时进入执行阶段。
+  if (owner.closing) return json(res, 503, { error: '服务正在关闭' });
+  if (activeJob) return json(res, 409, { error: `${activeJob.id} 正在构建或清理，请稍后再试` });
+  if (previous?.closed) return json(res, 409, { error: '该次构建已结束或已重试，请查看最新任务' });
+  if (previous) previous.closed = true;
+  const job = {
+    id: `job-${++seq}`, owner, options, controller: new AbortController(),
+    status: 'running', lines: [], listeners: new Set(), startedAt: Date.now(),
+  };
+  activeJob = job;
+  jobs.set(job.id, job);
+  job.done = runJob(job, build);
+  return json(res, 202, { jobId: job.id });
+}
+
+async function cancelJob(job, abort) {
+  if (!job.controller.signal.aborted && !job.finishing) {
+    pushLog(job, '正在中断构建并清理临时资源…');
+    job.controller.abort();
+    job.aborting = Promise.resolve().then(() => abort())
+      .catch((error) => pushLog(job, `中断时清理失败：${error.message}`));
+  }
+  await job.done;
+}
+
+function jsonError(message) {
+  return Object.assign(new Error(message), { statusCode: 400 });
+}
+
+function sourceOptions(body) {
+  const source = String(body.path || '').trim();
+  if (!source) throw jsonError('需要代码目录或压缩包路径');
+  if (body.overrides?.source && String(body.overrides.source).trim() !== source) {
+    throw jsonError('源码路径已修改，请先按新路径重新扫描并确认计划');
+  }
+  if (body.service != null && typeof body.service !== 'string') throw jsonError('服务目录必须为相对路径');
+  return { path: source, service: body.service?.trim() || undefined, overrides: overridesFrom(body) };
 }
 
 function json(res, status, payload) {
@@ -179,10 +262,12 @@ function json(res, status, payload) {
 }
 
 async function readBody(req) {
-  let raw = '';
-  for await (const chunk of req) raw += chunk;
+  const raw = (await readBuffer(req, 8 * 1024 * 1024)).toString('utf8');
   if (!raw) return {};
-  try { return JSON.parse(raw); } catch { throw Object.assign(new Error('请求体不是合法 JSON'), { statusCode: 400 }); }
+  let body;
+  try { body = JSON.parse(raw); } catch { throw jsonError('请求体不是合法 JSON'); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw jsonError('请求体必须是 JSON 对象');
+  return body;
 }
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
@@ -197,10 +282,12 @@ async function serveStatic(res, urlPath) {
 }
 
 /** 创建服务（不 listen），便于测试与 `tc build-serve` 复用。 */
-export function createBuildServer() {
+export function createBuildServer({ build = buildImage, abort = abortBuild } = {}) {
+  const owner = { closing: false };
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, 'http://127.0.0.1');
     try {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      if (owner.closing) return json(res, 503, { error: '服务正在关闭' });
       // 只允许本机访问：避免把能跑 docker 的接口暴露到网络上
       const origin = req.headers.origin;
       if (origin && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) return json(res, 403, { error: '只接受本机请求' });
@@ -209,7 +296,7 @@ export function createBuildServer() {
 
       // 浏览器上传压缩包：落临时目录，返回绝对路径交给 /api/plan 与 /api/build
       if (req.method === 'POST' && url.pathname === '/api/upload') {
-        await cleanupUploads();
+        await cleanupUploads({ owner });
         const contentType = String(req.headers['content-type'] || '');
         const boundary = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType);
         if (!contentType.startsWith('multipart/form-data') || !boundary) return json(res, 400, { error: '需要 multipart/form-data 上传' });
@@ -222,48 +309,50 @@ export function createBuildServer() {
         if (!file.content.length) return json(res, 400, { error: '上传的文件是空的' });
         const dir = await mkdtemp(path.join(tmpdir(), 'tc-web-upload-'));
         const target = path.join(dir, safeName);
-        await writeFile(target, file.content);
-        uploads.set(target, { dir, name: safeName, size: file.content.length, createdAt: Date.now() });
+        try {
+          await writeFile(target, file.content);
+        } catch (error) {
+          await rm(dir, { recursive: true, force: true });
+          throw error;
+        }
+        uploads.set(target, { owner, dir, name: safeName, size: file.content.length, createdAt: Date.now() });
         return json(res, 200, { ok: true, path: target, name: safeName, size: file.content.length });
       }
 
-      // 扫描：只读，不构建
+      if (req.method === 'DELETE' && url.pathname === '/api/upload') {
+        const { path: target } = await readBody(req);
+        if (activeJob?.options.path === target) return json(res, 409, { error: '构建尚未结束' });
+        await releaseUpload(target, owner);
+        return json(res, 200, { ok: true });
+      }
+
+      // 扫描只读，服务切换时丢弃上一份计划的人工覆盖。
       if (req.method === 'POST' && url.pathname === '/api/plan') {
-        const body = await readBody(req);
-        const sourcePath = String(body.path || '').trim();
-        if (!sourcePath) return json(res, 400, { error: '需要代码目录或压缩包路径' });
+        const { path: sourcePath, service, overrides } = sourceOptions(await readBody(req));
         const prepared = await prepareSource(sourcePath);
         try {
-          const scan = await scanSource(prepared.dir);
-          const plan = buildPlan({ scan, overrides: overridesFrom(body), sourceLabel: prepared.archive || sourcePath });
+          const scan = await scanSource(prepared.dir, { service });
+          const plan = buildPlan({ scan, overrides, sourceLabel: prepared.archive || sourcePath });
           return json(res, 200, { ok: true, plan: planPayload(plan), blockers: validatePlan(plan) });
         } finally {
-          await prepared.cleanup?.();
+          await prepared.cleanup();
         }
       }
 
-      // 构建：立即返回 jobId，日志走 SSE
       if (req.method === 'POST' && url.pathname === '/api/build') {
         const body = await readBody(req);
-        const sourcePath = String(body.path || '').trim();
-        if (!sourcePath) return json(res, 400, { error: '需要代码目录或压缩包路径' });
-        if (body.overrides?.platform && !PLATFORMS.includes(body.overrides.platform)) return json(res, 400, { error: `平台只能是 ${PLATFORMS.join(' / ')}` });
-        if (body.envFile) {
-          const info = await stat(String(body.envFile)).catch(() => null);
-          if (!info?.isFile()) return json(res, 400, { error: `env 文件不存在或不是文件：${body.envFile}` });
-        }
-        seq += 1;
-        const job = { id: `job-${seq}`, status: 'running', lines: [], listeners: new Set(), startedAt: Date.now(), cancelled: false };
-        jobs.set(job.id, job);
-        // 不 await：构建在后台跑，接口立刻返回
-        runJob(job, { path: sourcePath, overrides: overridesFrom(body), envFile: body.envFile || null, skipSmoke: body.skipSmoke, noCache: body.noCache });
-        return json(res, 202, { jobId: job.id });
+        const options = sourceOptions(body);
+        if (options.overrides.platform && !PLATFORMS.includes(options.overrides.platform)) return json(res, 400, { error: `平台只能是 ${PLATFORMS.join(' / ')}` });
+        return await enqueue(owner, build, res, {
+          ...options, envFile: String(body.envFile || '').trim() || null,
+          skipSmoke: body.skipSmoke === true, noCache: body.noCache === true,
+        });
       }
 
       const jobMatch = /^\/api\/jobs\/([^/]+)(?:\/(events|cancel|decide))?$/.exec(url.pathname);
       if (jobMatch) {
         const job = jobs.get(jobMatch[1]);
-        if (!job) return json(res, 404, { error: '任务不存在' });
+        if (!job || job.owner !== owner) return json(res, 404, { error: '任务不存在' });
         const action = jobMatch[2];
 
         if (!action && req.method === 'GET') {
@@ -281,67 +370,84 @@ export function createBuildServer() {
           return undefined;
         }
         if (action === 'cancel' && req.method === 'POST') {
-          job.cancelled = true;
-          await abortBuild();
-          pushLog(job, '⏸ 已中断，正在清理（停容器 / 删临时上下文）…');
-          finish(job, 'cancelled', job.report || null);
-          return json(res, 200, { ok: true, status: 'cancelled' });
+          if (job !== activeJob || job.finishing) return json(res, 409, { error: '该任务已结束或正在清理' });
+          await cancelJob(job, abort);
+          return json(res, 200, { ok: true, status: job.status });
         }
         if (action === 'decide' && req.method === 'POST') {
-          if (job.status === 'running') return json(res, 409, { error: '任务还在运行' });
           const body = await readBody(req);
-          const decision = String(body.action || '');
+          if (job.closed || !['failed', 'need-input'].includes(job.status)) {
+            return json(res, 409, { error: '仅未处理的失败任务可以选择下一步' });
+          }
+          const decision = body.action;
           if (decision === 'abort') {
-            // 任务链结束：如果源码是上传的压缩包，顺便清掉临时文件
-            const sourcePath = job.plan?.source;
-            if (sourcePath && uploads.has(sourcePath)) {
-              const meta = uploads.get(sourcePath);
-              uploads.delete(sourcePath);
-              await rm(meta.dir, { recursive: true, force: true }).catch(() => {});
-            }
+            if (activeJob?.options.path === job.options.path) return json(res, 409, { error: '此源码仍在构建中' });
+            job.closed = true;
+            await releaseUpload(job.options.path, owner);
             return json(res, 200, { ok: true, status: job.status });
           }
-          if (body.envFile) {
-            const info = await stat(String(body.envFile)).catch(() => null);
-            if (!info?.isFile()) return json(res, 400, { error: `env 文件不存在或不是文件：${body.envFile}` });
+          if (!['retry', 'retry-no-cache', 'retry-health', 'retry-env', 'skip-smoke'].includes(decision)) {
+            return json(res, 400, { error: '未知重试操作' });
           }
-          // 重试：沿用「原始扫描 + 用户改过的字段」；只把人工编辑过的字段带过去，
-          // 避免把未改过的自动推断值当成人工覆盖（否则会改变系统包/Python 包的安装语义）。
-          const base = job.plan || {};
-          const edited = new Set(base.edited || []);
-          const overrides = {};
-          for (const item of base.items || []) {
-            if (item.key === 'source') continue; // 源码路径由 base.source 决定
-            // healthPath 为 null 表示「用 TCP 探活」，必须显式传空串，否则会被扫描值覆盖回去
-            if (item.key === 'healthPath') { overrides.healthPath = item.value === null || item.value === undefined ? '' : item.value; continue; }
-            if (edited.has(item.key)) overrides[item.key] = item.value;
+          // 从上次实际提交的参数重建，避免推断依赖变成人工清单。
+          const options = { ...job.options, overrides: { ...job.options.overrides } };
+          if (job.plan?.service) options.service = job.plan.service;
+          const health = job.plan?.items.find((item) => item.key === 'healthPath');
+          if (health) options.overrides.healthPath = health.value ?? '';
+          if (decision === 'retry-health') {
+            if (typeof body.healthPath !== 'string') return json(res, 400, { error: '请提供健康路径，留空表示 TCP' });
+            options.overrides.healthPath = body.healthPath.trim();
+            options.skipSmoke = false;
           }
-          if (decision === 'retry-health') overrides.healthPath = body.healthPath === undefined ? overrides.healthPath : body.healthPath;
-          if (decision === 'retry-env') { /* 仅换 env 文件，其它不变 */ }
-          if (decision === 'skip-smoke') { /* 标记跳过探活 */ }
-          seq += 1;
-          const next = { id: `job-${seq}`, status: 'running', lines: [], listeners: new Set(), startedAt: Date.now(), cancelled: false };
-          jobs.set(next.id, next);
-          const sourcePath = job.plan?.source || body.path;
-          if (!sourcePath) return json(res, 400, { error: '找不到源码路径，请重新扫描' });
-          runJob(next, {
-            path: sourcePath,
-            overrides,
-            envFile: decision === 'retry-env' ? (body.envFile || job.envFile) : job.envFile,
-            skipSmoke: decision === 'skip-smoke',
-            noCache: Boolean(body.noCache),
-          });
-          return json(res, 202, { jobId: next.id });
+          if (decision === 'retry-env') {
+            options.envFile = String(body.envFile || '').trim();
+            if (!options.envFile) return json(res, 400, { error: '请填写运行时 env 文件路径' });
+          }
+          if (decision === 'skip-smoke') options.skipSmoke = true;
+          if (decision === 'retry-no-cache' || body.noCache === true) options.noCache = true;
+          return await enqueue(owner, build, res, options, job);
         }
       }
 
       return json(res, 404, { error: 'not found' });
     } catch (error) {
       const message = String(error.message || error);
-      const badInput = /路径不存在|既不是目录|不是目录|解压失败|需要代码目录/.test(message);
+      const badInput = /路径不存在|不是目录|解压失败|需要代码目录|未找到服务|服务目录|--service/.test(message);
       return json(res, error.statusCode || (badInput ? 400 : 500), { error: message });
     }
   });
+  const sweep = setInterval(() => {
+    void cleanupUploads({ owner }).catch(console.error);
+    for (const [id, job] of jobs) {
+      if (job.owner === owner && job !== activeJob && Date.now() - job.finishedAt > UPLOAD_TTL_MS) jobs.delete(id);
+    }
+  }, 60_000);
+  sweep.unref();
+  // SIGINT/SIGTERM 调用 shutdown 时先停止构建，再等 SSE 断开和上传文件清理。
+  let cleanup, shutdown;
+  const release = async () => {
+    owner.closing = true;
+    clearInterval(sweep);
+    if (activeJob?.owner === owner) await cancelJob(activeJob, abort);
+    await cleanupUploads({ all: true, owner });
+    for (const [id, job] of jobs) if (job.owner === owner) jobs.delete(id);
+  };
+  server.once('close', () => {
+    cleanup = release();
+    cleanup.catch(console.error);
+  });
+  server.shutdown = () => {
+    if (shutdown) return shutdown;
+    shutdown = (async () => {
+      owner.closing = true;
+      const closed = new Promise((resolve) => server.close(resolve));
+      if (activeJob?.owner === owner) await cancelJob(activeJob, abort);
+      server.closeIdleConnections?.();
+      await closed;
+      await cleanup;
+    })();
+    return shutdown;
+  };
   return server;
 }
 
@@ -354,7 +460,7 @@ export async function startBuildServer({ port = 4820, host = '127.0.0.1' } = {})
       : error));
     server.listen(port, host, resolve);
   });
-  return { server, port: server.address().port, url: `http://${host}:${server.address().port}` };
+  return { server, shutdown: server.shutdown, port: server.address().port, url: `http://${host}:${server.address().port}` };
 }
 
 export const _internals = { jobs, uploads, FIELDS, cleanupUploads };

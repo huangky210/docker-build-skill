@@ -33,7 +33,7 @@ export const CHECKS = [
   // ── 元数据 ──
   { id: 'M1', group: '元数据', label: 'frontmatter 的 name 与目录名一致', fix: '让 name 和安装目录同名（小写连字符）' },
   { id: 'M2', group: '元数据', label: 'description 写清「做什么 + 何时用」，含触发关键词', fix: '在 description 里补齐用户会说到的说法（如「帮我打个镜像」「构建失败」）' },
-  { id: 'M3', group: '元数据', label: 'when_to_use 说明典型使用场景', fix: '在 frontmatter 加 when_to_use' },
+  { id: 'M3', group: '元数据', label: '触发条件写在 description，首部字段兼容 Codex 校验器', fix: '将使用场景合并到 description，移除不支持的顶层字段' },
   { id: 'M4', group: '元数据', label: 'allowed-tools 声明所需工具', fix: '在 frontmatter 加 allowed-tools' },
   // ── 触发条件 ──
   { id: 'T1', group: '触发条件', label: '有正向路由（什么诉求 → 用什么命令）', fix: '在 SKILL.md 里加路由表/步骤' },
@@ -122,7 +122,8 @@ async function auditSkill(skillId) {
   const triggers = ['镜像', '构建', '确认', '中断'];
   const missingTriggers = triggers.filter((word) => !desc.includes(word));
   record('M2', desc.length > 40 && missingTriggers.length === 0, `description ${desc.length} 字${missingTriggers.length ? `，缺触发词：${missingTriggers.join('、')}` : ''}`);
-  record('M3', Boolean(front.when_to_use), front.when_to_use ? 'when_to_use 已声明' : '缺 when_to_use');
+  const extraKeys = Object.keys(front).filter((key) => !['name', 'description', 'allowed-tools', 'license', 'metadata'].includes(key));
+  record('M3', desc.length > 0 && !extraKeys.length, extraKeys.length ? '不支持的顶层字段 ' + extraKeys.join('、') : '使用 description');
   record('M4', Boolean(front['allowed-tools']), front['allowed-tools'] ? `allowed-tools: ${front['allowed-tools']}` : '缺 allowed-tools');
 
   record('T1', /(怎么用|步骤|协议契约)/.test(skillText) && /tc build/.test(skillText), '正向路由：诉求 → 命令');
@@ -229,7 +230,7 @@ async function auditSkill(skillId) {
   record('E1', /构建失败/.test(playbook) && /冒烟失败/.test(playbook) && /测试失败/.test(playbook), '排查手册覆盖三类失败');
   const buildSrc = await readFile(path.join(TOOLCHAIN, 'src', 'imagebuild', 'build.mjs'), 'utf8').catch(() => '');
   record('E2', /nextSteps/.test(buildSrc) && /下一步/.test(buildSrc), '失败报告带 nextSteps / 下一步');
-  record('E3', /process\.exit\(2\)/.test(binSrc) && /process\.exit\(3\)/.test(binSrc) && /process\.exit\(130\)/.test(cliSrc), '退出码 2/3/130 生效');
+  record('E3', /process\.exit\(2\)/.test(binSrc) && /process\.exit\(3\)/.test(binSrc) && /process\.exit\(130\)/.test(binSrc) && /cancelled: true/.test(cliSrc), '退出码 2/3/130 生效');
   record('E4', /构建日志/.test(buildSrc) && /容器日志/.test(buildSrc), '构建/冒烟失败都带日志');
   record('E5',
     /skipSmoke: true/.test(cliSrc) && /noCache: true/.test(cliSrc) && /ignoreProbe|忽略探活/.test(cliSrc) && /envFile/.test(cliSrc),

@@ -1,10 +1,7 @@
 #!/usr/bin/env node
 // docker-build CLI entry: build | build-serve
 // 只依赖 Node 内置模块；无需 npm install。
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
-const TOOLCHAIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function usage() {
   console.log(`自动打镜像（docker-build）
@@ -15,7 +12,8 @@ function usage() {
 核心:
   build <目录|压缩包>     给一个代码目录/压缩包，自动扫描 → 确认 → 打镜像 → 冒烟 → 测试
                           --dry-run 只看要确认什么；--json 输出结构化计划（给 agent 用）
-                          --yes 全用推断值；--save f.tar 导出镜像；--rm 构建成功后删除镜像
+                          --yes 非交互构建确认，--service <相对目录> 选择服务（根目录用 .）
+                          --save f.tar 导出并核验 tar，--rm 成功后移除本地标签
                           --skip-smoke 跳过探活；--no-cache 不用构建缓存；--source <路径> 等价于位置参数
                           --runtime-env-file 注入运行环境变量（--env-file 兼容别名）
                           --set key=value 覆盖任意字段（可重复；列表用逗号，如 --set pythonPackages=fastapi,uvicorn）
@@ -36,40 +34,47 @@ function parseArgs(argv) {
   const out = { options: {}, positional: [] };
   const takesValue = new Set([
     '--port', '--tag', '--base', '--start', '--compile', '--install', '--test', '--env', '--save', '--health',
-    '--platform', '--env-file', '--runtime-env-file', '--set', '--python-packages', '--system-packages',
+    '--service', '--platform', '--env-file', '--runtime-env-file', '--set', '--python-packages', '--system-packages',
     '--frontend-deps', '--backend-packages', '--languages', '--source', '--path',
   ]);
+  const allowEmpty = new Set(['--health', '--env', '--frontend-deps', '--backend-packages', '--python-packages', '--system-packages']);
   for (let i = 0; i < argv.length; i += 1) {
-    const item = argv[i];
+    const raw = argv[i];
+    const eq = raw.startsWith('--') ? raw.indexOf('=') : -1;
+    const item = eq > 0 ? raw.slice(0, eq) : raw;
+    const inline = eq > 0 ? raw.slice(eq + 1) : undefined;
+    if (inline !== undefined && !takesValue.has(item)) throw new Error(`选项不接受值或不存在：${item}`);
     if (item === '-h' || item === '--help') { out.options.help = true; continue; }
     if (item === '--yes') { out.options.yes = true; continue; }
     if (item === '--dry-run') { out.options.dryRun = true; continue; }
-    // --set key=value 可重复：覆盖任意字段（包括依赖清单、语言、扫描报告等）
-    if (item === '--set' || item.startsWith('--set=')) {
-      const value = item === '--set' ? argv[i + 1] : item.slice('--set='.length);
-      if (value === undefined || (item === '--set' && value.startsWith('--'))) throw new Error('--set 需要 key=value');
-      if (!Array.isArray(out.options.set)) out.options.set = [];
-      out.options.set.push(value);
-      if (item === '--set') i += 1;
-      continue;
-    }
     if (item === '--skip-smoke') { out.options['skip-smoke'] = true; continue; }
     if (item === '--no-cache') { out.options['no-cache'] = true; continue; }
     if (item === '--rm') { out.options.rm = true; continue; }
     if (takesValue.has(item)) {
-      const value = argv[i + 1];
-      if (value === undefined || value.startsWith('--')) throw new Error(`${item} 需要一个值`);
-      out.options[item.replace(/^--?/, '')] = value;
-      i += 1;
+      const value = inline ?? argv[++i];
+      if (value === undefined || (!value.trim() && !allowEmpty.has(item)) || (inline === undefined && value.startsWith('--'))) throw new Error(`${item} 需要一个值`);
+      if (item === '--set') (out.options.set ??= []).push(value);
+      else out.options[item.slice(2)] = value;
       continue;
     }
-    if (item.startsWith('--')) { out.options[item.slice(2)] = true; continue; }
+    if (item === '--json') { out.options.json = true; continue; }
+    if (item.startsWith('-')) throw new Error(`未知选项：${item}`);
     out.positional.push(item);
   }
   return out;
 }
 
-const { options, positional } = parseArgs(process.argv.slice(2));
+const args = process.argv.slice(2);
+let parsed;
+try {
+  parsed = parseArgs(args);
+  if (parsed.positional.length > 2) throw new Error('请只提供一个源码路径，含空格时请加引号');
+} catch (error) {
+  if (args.includes('--json')) process.stdout.write(JSON.stringify({ ok: false, error: error.message }) + '\n');
+  console.error('✗ ' + error.message);
+  process.exit(1);
+}
+const { options, positional } = parsed;
 const [command, ...rest] = positional;
 if (!command || options.help) {
   usage();
@@ -82,6 +87,7 @@ if (command === 'build') {
     const { cmdBuild } = await import('../src/imagebuild/cli.mjs');
     const result = await cmdBuild({ input: rest[0] || options.source || options.path, options, io: { stdin: process.stdin, stdout: process.stdout } });
     // 构建/冒烟/测试任何一步失败都要反映到退出码，方便脚本判断
+    if (result?.cancelled) process.exit(130);
     if (result?.built && !result.report?.ok) process.exit(3);
   } catch (error) {
     if (error?.code === 'NEED_INPUT') process.exit(2);
@@ -97,9 +103,15 @@ if (command === 'build') {
 if (command === 'build-serve') {
   try {
     const { startBuildServer } = await import('../src/imagebuild/web.mjs');
-    const { url } = await startBuildServer({ port: options.port ? Number(options.port) : 4820 });
+    const { url, shutdown } = await startBuildServer({ port: options.port ? Number(options.port) : 4820 });
     console.log(`docker-build 界面: ${url}`);
     console.log('Ctrl+C 停止');
+    const stop = async () => {
+      await shutdown();
+      process.exit(0);
+    };
+    process.once('SIGINT', stop);
+    process.once('SIGTERM', stop);
   } catch (error) {
     console.error(`✗ ${error instanceof Error ? error.message : error}`);
     process.exit(1);
