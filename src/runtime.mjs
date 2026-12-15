@@ -5,10 +5,10 @@ import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
 /**
- * 跑一个子进程，收集输出的最后 80 行（tail）。
+ * 跑一个子进程，默认收集输出的最后 80 行（tail）。
  * logFile 可选：传了就把完整输出追加到文件（跨平台；不传则不落盘，避免 /dev/null 在 Windows 上不可用）。
  */
-export async function runCommand({ command, args = [], cwd, env = {}, timeoutMs = 600000, logFile = null, shell = false, onChild = null, signal }) {
+export async function runCommand({ command, args = [], cwd, env = {}, timeoutMs = 600000, logFile = null, shell = false, onChild = null, signal, tailLines = 80 }) {
   let stream = null;
   if (logFile) {
     try {
@@ -33,7 +33,7 @@ export async function runCommand({ command, args = [], cwd, env = {}, timeoutMs 
   let tail = '';
   const keep = (chunk) => {
     if (stream) stream.write(chunk);
-    tail = (tail + chunk.toString()).split('\n').slice(-80).join('\n');
+    tail = (tail + chunk.toString()).split('\n').slice(-tailLines).join('\n');
   };
   child.stdout.on('data', keep);
   child.stderr.on('data', keep);

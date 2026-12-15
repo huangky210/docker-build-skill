@@ -90,7 +90,7 @@ tc build ./java-api --yes --port 8080 --health /health --test 'java -cp classes 
 
 - 默认使用 Ruby 3.3 Alpine。非空的 Gemfile 使用 Bundler，发现 `Gemfile.lock` 时用冻结模式安装。先复制项目再装依赖，服务目录内的本地 path gem 也能参与安装。
 - 优先检查 Rails 的 `bin/rails` 或 Rails 应用配置，再检查 Rack 的 `config.ru`，最后尝试 `server.rb`、`app.rb` 和 `main.rb`。Rack 项目请核对 Puma 或 rackup 及服务器依赖。只有 `config.ru` 且未使用 Bundler 时会安装 rackup 和 WEBrick。
-- Rails、Rack 启动命令使用 `$PORT`。普通 Ruby 脚本需自行读取端口并监听容器外可访问的地址。Alpine 默认通过 Bundler 安装时，若 Gemfile 声明了 Rails、railties、Puma 等常见原生依赖，模板会临时安装编译工具并在同一层清理。自定义安装命令或系统包需自行配齐编译依赖和运行库。Rails 密钥、数据库与资产编译由项目配置。已有 RSpec 套件时可指定 `--test 'bundle exec rspec'`。
+- Rails、Rack 启动命令使用 `$PORT`。普通 Ruby 脚本需自行读取端口并监听容器外可访问的地址。Alpine 默认通过 Bundler 安装时，若 Gemfile 声明了 Rails、railties、Puma 等常见原生依赖，模板会临时安装编译工具并在同一层清理。Rails 运行镜像保留 `tzdata` 供 TZInfo 加载时区。自定义安装命令或系统包需自行配齐编译依赖和运行库。Rails 密钥、数据库与资产编译由项目配置。已有 RSpec 套件时可指定 `--test 'bundle exec rspec'`。
 
 ## PHP
 

@@ -53,7 +53,7 @@ for (const name of expected) {
     }
     const result = f.negative ? 'rejected as expected' : 'restored, HTTP 200';
     rows.push('| ' + [name, r.testStage, r.testExit, r.smoke, result, r.imageId.slice(7,19)].join(' | ') + ' |');
-    // Exclude console output and request headers from annotations.
+    // Publish only the allowlisted assertion marker, never raw output or headers.
     const { name: id, stack, generated, dockerfileSha256, imageId, testStage, testExit, smoke, sha256, response, sameImage, expectedFailure, preservedTag, exported } = r;
     results.push({ name: id, ...(r.proof && { proof: r.proof, startCommand: r.startCommand, command: r.command }), stack, generated, dockerfileSha256, imageId, testStage, testExit, smoke, sha256, response, sameImage, expectedFailure, preservedTag, exported });
   } catch (error) {

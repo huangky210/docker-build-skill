@@ -100,7 +100,10 @@ test('给了 env 文件就能起来：--env-file 注入后冒烟通过', { skip 
 test('容器启动后立即退出：诊断为「启动后退出（退出码 N）」并提示修 --start/--env-file', { skip }, async () => {
   const app = {
     'package.json': { name: 'crash-app', version: '1.0.0', type: 'module', scripts: { start: 'node src/server.mjs' } },
-    'src/server.mjs': `console.error('boom: config file missing'); process.exit(7);`,
+    'src/server.mjs': `console.error('booting');
+      console.error('Error: boom: config file missing');
+      for (let i = 0; i < 120; i++) console.error('  from server.rb:' + i);
+      process.exit(7);`,
   };
   const root = await project(app);
   const tag = `tc-robust-crash-${process.pid}:1`;
@@ -113,7 +116,9 @@ test('容器启动后立即退出：诊断为「启动后退出（退出码 N）
     assert.equal(report.containerState?.exitCode, 7, '要报出真实退出码');
     assert.match(report.steps.find((step) => step.name === '冒烟检查').detail, /启动后.*退出（退出码 7）/);
     assert.ok(report.nextSteps.some((step) => /--start|--env-file/.test(step)));
-    assert.match(report.containerLogTail || '', /boom: config file missing/, '要把容器日志带给用户');
+    assert.match(report.containerLogTail || '', /boom: config file missing/, '保留长调用栈之前的异常');
+    assert.match(report.containerLogTail, /from server\.rb:119/);
+    assert.ok(report.containerLogTail.split('\n').length <= 10);
   } finally {
     await new Promise((resolve) => execFile('docker', ['rmi', '-f', tag], { timeout: 60000 }, () => resolve()));
     await rm(root, { recursive: true, force: true });

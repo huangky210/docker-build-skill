@@ -51,6 +51,7 @@ export async function inspectRuby(dir, analysis, excludeDirs = []) {
   // 常见 Rails 依赖（如 bigdecimal、psych）及 Puma 会在 Alpine 上编译原生扩展。
   const nativeGems = bundled && /^\s*gem\s*(?:\(\s*)?['"](?:rails|railties|actionpack|activesupport|puma|bigdecimal|psych|nokogiri)['"]/m.test(gems);
   if (nativeGems) notes.push('使用默认 Bundler 安装时，Alpine 临时安装原生扩展编译工具。手工指定系统包时请自行包含编译依赖。');
+  const needsZoneinfo = /^\s*gem\s*(?:\(\s*)?['"](?:rails|railties|activesupport|tzinfo)['"]/m.test(gems);
   const prefix = bundled ? 'bundle exec ' : '';
   let install = bundled ? (locked ? 'BUNDLE_FROZEN=true bundle install' : 'bundle install') : null;
   let entry, command, port;
@@ -82,6 +83,7 @@ export async function inspectRuby(dir, analysis, excludeDirs = []) {
   if (!command) notes.push('未识别 Ruby 服务入口，请通过 --start 提供监听 0.0.0.0 的启动命令。');
   return {
     baseImage: LIBRARY + 'ruby:3.3-alpine', manager: bundled ? 'bundler' : null,
+    needsZoneinfo: needsZoneinfo || entry === 'bin/rails',
     install, start: command ? prefix + command : null, startFrom: entry, entry, port, nativeGems, notes,
   };
 }
@@ -144,6 +146,10 @@ function render({ plan, meta, lines, run, jsonCmd, systemSteps, family }, php) {
     lines.push(run('apk add --no-cache --virtual .tc-ruby-build build-base linux-headers yaml-dev zlib-dev && '
       + install + ' && apk del .tc-ruby-build'));
   } else if (install) lines.push(run(install));
+  // Rails loads TZInfo at boot. Keep zoneinfo after removing the build-only toolchain.
+  if (!php && family === 'alpine' && meta?.needsZoneinfo && !plan.systemEdited) {
+    lines.push('RUN apk add --no-cache tzdata');
+  }
   if (build) lines.push(run(build));
   lines.push('ENV PORT=' + port, 'EXPOSE ' + port, jsonCmd(start));
 }

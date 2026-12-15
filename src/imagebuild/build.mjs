@@ -19,6 +19,18 @@ function freePort() {
   });
 }
 
+// Ruby and Java exceptions often start well before the last few stack frames.
+// Keep the error line and the end of the log within the CLI/Web ten-line limit.
+function smokeLogExcerpt(text) {
+  const lines = text.split('\n').filter((line) => line.trim());
+  if (lines.length <= 10) return lines.join('\n');
+  const last = lines.length - 9;
+  const error = lines.findIndex((line) => /\b(?:error|fatal|exception|panic)\b|\b[\w:]{1,120}(?:Error|Exception|NotFound)\b/i.test(line));
+  if (error >= last) return lines.slice(-10).join('\n');
+  const start = Math.max(0, error - 1);
+  return [...lines.slice(start, start + 4), '…', ...lines.slice(-5)].join('\n');
+}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // 供中断使用：记住正在跑的容器与临时上下文，Ctrl+C 时能清干净
@@ -302,8 +314,8 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, skipSmoke 
         const status = stateNow?.status || 'unknown';
         const exitCode = stateNow ? stateNow.exitCode : -1;
         const exited = probe.exited || status === 'exited' || status === 'dead';
-        const logs = await run({ command: 'docker', args: ['logs', '--tail', '40', container], timeoutMs: 30000 }).catch(() => ({ tail: '' }));
-        report.containerLog = logs.tail;
+        const logs = await run({ command: 'docker', args: ['logs', '--tail', '200', container], tailLines: 201, timeoutMs: 30000 }).catch(() => ({ tail: '' }));
+        report.containerLog = smokeLogExcerpt(logs.tail || '');
         report.containerState = stateNow;
         if (exited) {
           step('冒烟检查', 'failed', `容器启动后立即退出（退出码 ${exitCode}）`);
@@ -329,8 +341,7 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, skipSmoke 
           log(`  → 服务需要运行环境变量：${names.join('、') || '（见上方日志）'}`);
           log('    这些值不该打进镜像。用一个 env 文件在运行时注入：--env-file <文件>');
         }
-        const lines = text.split('\n').filter((line) => line.trim());
-        for (const line of (lines.length ? lines : ['（容器没有输出任何日志）']).slice(-15)) log(`  ${line}`);
+        for (const line of (report.containerLog || '（容器没有输出任何日志）').split('\n')) log(`  ${line}`);
         report.ok = false;
         report.failedAt = 'smoke';
         // 直接告诉用户下一步能用哪个参数修
@@ -444,7 +455,7 @@ export function renderReport(report, { color = false } = {}) {
     }
     if (report.containerLog) {
       lines.push('');
-      lines.push('容器日志（最后几行）：');
+      lines.push('容器日志（摘要）：');
       for (const line of String(report.containerLog).split('\n').slice(-10)) lines.push(`  ${line}`);
     }
   }

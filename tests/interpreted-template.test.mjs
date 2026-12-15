@@ -84,6 +84,7 @@ for (const [framework, fixture] of Object.entries(rubyFrameworks)) {
     if (framework === 'rails') {
       assert.match(output, /bundle exec ruby bin\/rails server/);
       assert.match(output, /apk add .*build-base.*yaml-dev.*&& bundle install && apk del \.tc-ruby-build/);
+      assert.match(output, /apk del \.tc-ruby-build.*\nRUN apk add --no-cache tzdata/);
       for (const custom of [{ systemPackages: 'git' }, { installCommand: 'bundle install --local' }]) {
         const manual = buildPlan({ scan, overrides: { ...overrides, ...custom }, sourceLabel: root });
         assert.doesNotMatch(renderDockerfile(manual), /\.tc-ruby-build/);

@@ -27,6 +27,7 @@
 | `npm ERR!` / `pip install` 报错 | 依赖装不上（网络、私有源、版本冲突） | 检查软件源和版本。不要把含凭据的配置复制进镜像。排查缓存时加 `--no-cache` |
 | `No executable Spring Boot jar` 或 `Multiple Spring Boot jars` | 未找到唯一的可执行 Boot 包 | 检查 Maven 的 repackage 或 Gradle 的 bootJar 产物。若使用自定义打包方式，核对 `--compile`、`--start` 和产物路径 |
 | Gradle 或 Maven 显示成功但没有执行单测 | 未发现测试源码、任务被跳过或缺测试引擎 | 检查 `src/test/java`、JUnit 引擎以及测试任务的实际结果。用 `--test` 指定需要执行的任务 |
+| Rails 显示 `TZInfo::DataSourceNotFound` | 缺少运行时区数据 | Alpine 自动模板为 Rails 保留 `tzdata`。覆盖系统包时请包含它，或通过 Gemfile 提供 tzinfo-data |
 | Rails 或 Rack 无法提供 HTTP 服务 | Web 服务器、原生扩展或应用配置缺失 | 核对 Gemfile 中的 rackup、WEBrick 或 Puma，查看应用日志、实际监听端口和数据库配置。自定义系统包时需自行提供原生扩展的编译依赖 |
 | Bundler 或 Composer 依赖安装失败 | 锁文件、编译库或 PHP 扩展不匹配 | 核对基础镜像版本、包管理器和本地路径依赖。检查项目是否需要额外系统包或扩展 |
 | Rust 或 .NET 的运行文件缺失 | 发布目录为空或入口推断有误 | 确认编译阶段的 `/out/` 里有程序或 DLL，最终镜像中对应路径为 `/app/` |
