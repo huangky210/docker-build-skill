@@ -95,3 +95,26 @@ test('per-module health detection survives duplicate routes and mixed Maven sibl
   assert.deepEqual(validatePlan(orders), []);
   assert.deepEqual(orders.excludeDirs, []);
 });
+
+test('database pulls switch official mirrors on throttling, enforce platform and stop after bounded retries', async () => {
+  const { databaseImage } = await import('./acceptance/databases.mjs');
+  const pulls = [], waits = [];
+  const image = 'postgres:16-alpine', mirror = 'public.ecr.aws/docker/library/' + image;
+  const docker = async (...args) => {
+    const ref = args.at(-1);
+    if (args[0] === 'image') return ref === mirror && pulls.includes(mirror) ? 'linux/arm64' : 'linux/amd64';
+    assert.deepEqual(args.slice(0, 3), ['pull', '--platform', 'linux/arm64']);
+    pulls.push(ref);
+    if (ref === image) throw new Error('Rate exceeded');
+  };
+  assert.equal(await databaseImage(docker, image, 'linux/arm64'), mirror);
+  assert.equal(await databaseImage(docker, image, 'linux/arm64'), mirror);
+  assert.deepEqual(pulls, [image,mirror]);
+  const unavailable = async (...args) => {
+    if (args[0] === 'pull') pulls.push(args.at(-1));
+    return 'linux/amd64';
+  };
+  await assert.rejects(databaseImage(unavailable, image, 'linux/arm64', async (ms) => waits.push(ms)), /Cannot obtain/);
+  assert.deepEqual(waits, [3000,6000]);
+  assert.equal(pulls.length, 8);
+});

@@ -40,7 +40,7 @@ TC_REPORT=acceptance.json npm run test:images:all
 
 六个项目均无 Dockerfile。使用本机 Docker 引擎和默认 BuildKit 构建器。需要 Docker 网络管理能力、构建容器能访问默认 IPv4 bridge 上的测试仓库，以及对公开基础镜像与依赖源的访问。建议用 Node 22.15 或更新版本读取 zstd 压缩镜像层。
 
-- `postgres` 和 `mysql` 各自创建独立网络与数据库容器，不发布数据库端口。通过 SQL 等待就绪，冒烟与测试分别写入 6 和 7。回载服务从同一个库查询乘积并写入 42，再用原生客户端核对三条记录。测试结束清理本次临时数据库、匿名卷和网络。
+- `postgres` 和 `mysql` 优先复用架构匹配的数据库镜像，缺失时依次从 Docker Hub 和 ECR 拉取同版本官方镜像，最多三轮。各自创建独立网络与数据库容器，不发布数据库端口。通过 SQL 等待就绪，冒烟与测试分别写入 6 和 7。回载服务从同一个库查询乘积并写入 42，再用原生客户端核对三条记录。测试结束清理本次临时数据库、匿名卷和网络。
 - `private-npm` 和 `private-pip` 使用临时 npm 与 Python Simple API 仓库。验证匿名读取返回 401，使用 BuildKit 临时配置且关闭缓存后，实际请求元数据和 tarball 或 wheel。检查运行时导入、应用响应、导出镜像配置及逐层凭据残留。一次性凭据仅用于本地测试仓库，无需提供真实账号。
 - `maven-modules` 从包含五个 POM 的项目选择嵌套订单服务和上游共享库，执行 JUnit 并运行 Spring Boot。 `npm-workspaces` 先编译共享包，再构建 API。兄弟应用的构建脚本故意报错，执行到它就不能通过。
 

@@ -77,6 +77,29 @@ async function writeEnv(file, vars) {
   await writeFile(file, lines.join('\n') + '\n', { mode: 0o600, flag: 'wx' });
 }
 
+// Public registries can throttle a runner's shared IP. Reuse a matching
+// architecture first. Fall back only between mirrors of the same official tag.
+export async function databaseImage(docker, image, platform, pause = sleep) {
+  const candidates = [image, 'public.ecr.aws/docker/library/' + image];
+  const matches = async (ref) => {
+    const found = await docker('image', 'inspect', '--format', '{{.Os}}/{{.Architecture}}', ref).catch(() => '');
+    return found === platform;
+  };
+  for (const ref of candidates) if (await matches(ref)) return ref;
+  let last;
+  for (let round = 0; round < 3; round++) {
+    for (const ref of candidates) {
+      try {
+        await docker('pull', '--platform', platform, ref);
+        if (await matches(ref)) return ref;
+      } catch (error) { last = error; }
+    }
+    if (round < 2) await pause(3000 * (round + 1));
+  }
+  throw new Error('Cannot obtain ' + image + ' for ' + platform + ' from Docker Hub or ECR. ' +
+    (last?.stderr || 'Unexpected image platform').slice(-400));
+}
+
 async function setup(name, { dir, id, platform, docker }) {
   const engine = engines[name];
   const network = id + '-network';
@@ -99,12 +122,13 @@ async function setup(name, { dir, id, platform, docker }) {
     }
   }
   try {
+    const image = await databaseImage(docker, engine.image, platform);
     // Only these ephemeral fixture files carry values. They live outside src/.
     await writeEnv(serverEnv, engine.env(password, root));
     await writeEnv(clientEnv, { DB_HOST: 'database', DB_USER: 'tc_app', DB_NAME: 'tc_data', DB_PASSWORD: password });
     networkId = await docker('network', 'create', network);
-    containerId = await docker('create', '--name', db, '--platform', platform,
-      '--network', network, '--network-alias', 'database', '--env-file', serverEnv, 'public.ecr.aws/docker/library/' + engine.image);
+    containerId = await docker('create', '--pull=never', '--name', db, '--platform', platform,
+      '--network', network, '--network-alias', 'database', '--env-file', serverEnv, image);
     await docker('start', containerId);
     // The entrypoints initially start a socket-only server. Wait for a real
     // authenticated TCP query, since accepting connections alone isn't enough.
