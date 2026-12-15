@@ -1,0 +1,8 @@
+# 统一换行：文本文件 checkout 为 LF（Windows 上也一致），图片按二进制处理
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.svg text eol=lf

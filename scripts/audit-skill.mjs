@@ -78,10 +78,10 @@ export const CHECKS = [
 ];
 
 function parseFrontmatter(text) {
-  const match = /^---\n([\s\S]*?)\n---\n/.exec(text);
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(text);
   if (!match) return {};
   const out = {};
-  for (const line of match[1].split('\n')) {
+  for (const line of match[1].split(/\r?\n/)) {
     const kv = /^([a-zA-Z_-]+):\s*(.*)$/.exec(line);
     if (kv) out[kv[1]] = kv[2].trim();
   }
@@ -103,7 +103,8 @@ async function auditSkill(skillId) {
   const results = [];
   const record = (id, ok, detail) => results.push({ id, ok, detail: detail || '' });
   const skillFile = path.join(dir, 'SKILL.md');
-  const skillText = (await exists(skillFile)) ? await readFile(skillFile, 'utf8') : '';
+  // 统一成 LF：Windows 上如果文件被 checkout 成 CRLF，frontmatter/行内正则也能正常匹配
+  const skillText = ((await exists(skillFile)) ? await readFile(skillFile, 'utf8') : '').replace(/\r\n/g, '\n');
   const front = parseFrontmatter(skillText);
   const refDir = path.join(dir, 'references');
   const refs = (await exists(refDir)) ? (await readdir(refDir)).filter((name) => name.endsWith('.md')) : [];
@@ -131,7 +132,7 @@ async function auditSkill(skillId) {
 
   const binSrc = await readFile(path.join(TOOLCHAIN, 'bin', 'toolchain.mjs'), 'utf8').catch(() => '');
   const cliSrc = await readFile(path.join(TOOLCHAIN, 'src', 'imagebuild', 'cli.mjs'), 'utf8').catch(() => '');
-  const readme = await readFile(path.join(TOOLCHAIN, 'README.md'), 'utf8').catch(() => '');
+  const readme = (await readFile(path.join(TOOLCHAIN, 'README.md'), 'utf8').catch(() => '')).replace(/\r\n/g, '\n');
 
   // 安装一致性：已装则逐文件比对（SKILL.md / references / bin/tc / bin/tc.cmd）
   const installed = Object.entries(HOSTS).filter(([, root]) => existsSync(path.join(root, 'skills', skillId)));
@@ -226,7 +227,7 @@ async function auditSkill(skillId) {
       && /前端依赖/.test(skillText) && /后端依赖/.test(skillText) && /折叠/.test(skillText),
     '依赖分前端/后端 + Web 可折叠面板（展开查看/修改/确认）');
 
-  const playbook = await readFile(path.join(refDir, 'failure-playbook.md'), 'utf8').catch(() => '');
+  const playbook = (await readFile(path.join(refDir, 'failure-playbook.md'), 'utf8').catch(() => '')).replace(/\r\n/g, '\n');
   record('E1', /构建失败/.test(playbook) && /冒烟失败/.test(playbook) && /测试失败/.test(playbook), '排查手册覆盖三类失败');
   const buildSrc = await readFile(path.join(TOOLCHAIN, 'src', 'imagebuild', 'build.mjs'), 'utf8').catch(() => '');
   record('E2', /nextSteps/.test(buildSrc) && /下一步/.test(buildSrc), '失败报告带 nextSteps / 下一步');
@@ -266,7 +267,7 @@ async function auditSkill(skillId) {
   }
   record('D5', brokenLinks.length === 0, brokenLinks.length ? `失效：${brokenLinks.slice(0, 4).join('; ')}` : `${new Set(docFiles).size} 篇文档的本地链接全部有效`);
   // D6：文档与实现一致（新参数/新行为写进文档）
-  const referenceDocs = await Promise.all(refs.map((name) => readFile(path.join(refDir, name), 'utf8').catch(() => '')));
+  const referenceDocs = await Promise.all(refs.map((name) => readFile(path.join(refDir, name), 'utf8').catch(() => '').then((text) => text.replace(/\r\n/g, '\n'))));
   const allDocs = `${skillText}\n${readme}\n${referenceDocs.join('\n')}`;
   const missingDoc = [
     ['--rm', /--rm/, skillText],
@@ -278,7 +279,7 @@ async function auditSkill(skillId) {
   ].filter(([, pattern, text]) => !pattern.test(text)).map(([label]) => label);
   record('D6', missingDoc.length === 0, missingDoc.length ? `文档缺：${missingDoc.join('、')}` : '新参数与新行为已写入 SKILL/README/references');
   // D7：交付说明
-  const deliveryDoc = await readFile(path.join(TOOLCHAIN, 'docs', 'DOCKER-BUILD-SKILL.md'), 'utf8').catch(() => '');
+  const deliveryDoc = (await readFile(path.join(TOOLCHAIN, 'docs', 'DOCKER-BUILD-SKILL.md'), 'utf8').catch(() => '')).replace(/\r\n/g, '\n');
   const deliveryNeed = ['安装', '交互', '故障', '移植', 'gemini', 'codex', 'claude code', '已知边界'];
   const missingDelivery = deliveryNeed.filter((word) => !deliveryDoc.toLowerCase().includes(word.toLowerCase()));
   record('D7', deliveryDoc.length > 500 && missingDelivery.length === 0, deliveryDoc.length > 500 ? (missingDelivery.length ? `交付说明缺：${missingDelivery.join('、')}` : `交付说明 ${deliveryDoc.split('\n').length} 行`) : '缺 docs/DOCKER-BUILD-SKILL.md');
@@ -289,7 +290,7 @@ async function auditSkill(skillId) {
     launcherTemplate && /spawnSync/.test(await readFile(path.join(TOOLCHAIN, 'bin', 'tc-launcher.mjs'), 'utf8').catch(() => ''))
       && /tc\.cmd/.test(installerText) && /#!\/usr\/bin\/env node/.test(await readFile(path.join(TOOLCHAIN, 'bin', 'tc-launcher.mjs'), 'utf8').catch(() => '')),
     'Node 启动器 + Windows tc.cmd + 环境变量/项目内发现');
-  const hostsDoc = await readFile(path.join(TOOLCHAIN, 'docs', 'HOSTS.md'), 'utf8').catch(() => '');
+  const hostsDoc = (await readFile(path.join(TOOLCHAIN, 'docs', 'HOSTS.md'), 'utf8').catch(() => '')).replace(/\r\n/g, '\n');
   const skillPlatforms = ['gemini', 'codex', 'claude code', '.gemini/skills', '.codex/skills', '.claude/skills'];
   const missingPlatforms = skillPlatforms.filter((word) => !skillText.toLowerCase().includes(word) && !hostsDoc.toLowerCase().includes(word));
   record('R4', missingPlatforms.length === 0 && /gemini/.test(deliveryDoc), missingPlatforms.length ? `缺平台说明：${missingPlatforms.join('、')}` : 'SKILL/HOSTS/交付说明覆盖三平台');

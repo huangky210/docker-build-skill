@@ -315,9 +315,16 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, skipSmoke 
         log('容器日志：');
         const text = String(logs.tail || '');
         // 认出常见的「缺配置」模式，直接告诉用户该补什么
-        const missingEnv = /(?:缺(?:少)?以下环境变量|以下环境变量必须填写)[：:]\s*([A-Z0-9_,、\s]+)|required env(?:ironment)? var(?:iable)?s?:?\s*([A-Z0-9_,\s]+)|Missing required environment variable:?\s*([A-Z0-9_]+)/i.exec(text);
-        if (missingEnv) {
-          const names = (missingEnv[1] || missingEnv[2] || missingEnv[3] || '').split(/[,，、\s]+/).filter(Boolean);
+        // 只取同一行里的变量名（大写开头），不要把后续 npm error 等日志也吞进来
+        const missingEnvPatterns = [
+          /(?:缺(?:少)?以下环境变量|以下环境变量必须填写)[：:][ \t]*([A-Z][A-Z0-9_]*(?:[、,， \t]+[A-Z][A-Z0-9_]*)*)/,
+          /[Rr]equired env(?:ironment)? var(?:iable)?s?[：:]?[ \t]*([A-Z][A-Z0-9_]*(?:[、, \t]+[A-Z][A-Z0-9_]*)*)/,
+          /[Mm]issing required environment variable[：:]?[ \t]*([A-Z][A-Z0-9_]*(?:[、, \t]+[A-Z][A-Z0-9_]*)*)/,
+        ];
+        let missingEnvMatch = null;
+        for (const pattern of missingEnvPatterns) { missingEnvMatch = pattern.exec(text); if (missingEnvMatch) break; }
+        if (missingEnvMatch) {
+          const names = missingEnvMatch[1].split(/[,，、\s]+/).filter(Boolean);
           report.missingEnv = names;
           log(`  → 服务需要运行环境变量：${names.join('、') || '（见上方日志）'}`);
           log('    这些值不该打进镜像。用一个 env 文件在运行时注入：--env-file <文件>');

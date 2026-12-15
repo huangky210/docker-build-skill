@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -46,9 +46,14 @@ jobs:
           node --test tests/*.test.mjs > /tmp/test.log 2>&1
           code=$?
           tail -n 120 /tmp/test.log
+          echo "::notice title=Node test totals::$(grep -E '^# (tests|pass|fail|skipped|cancelled) ' /tmp/test.log | tr '\n' ' ')"
+          if grep -Eq '^# skipped [1-9]' /tmp/test.log; then
+            echo "::error::Docker is required on this runner. Tests must not be skipped."
+            exit 1
+          fi
           if [ "$code" -ne 0 ]; then
-            echo "::error::node --test failed (exit $code)"
-            grep -E "^not ok|^  error:|^  actual:|^  expected:|AssertionError|ERR_|^# (tests|pass|fail)" -A 4 /tmp/test.log | head -n 160 | while IFS= read -r line; do echo "::error::$line"; done
+            excerpt=$(grep -E "^not ok|^# (tests|pass|fail)" -A 24 /tmp/test.log | head -n 90 | tr '\n' '~' | cut -c1-3500 | sed 's/%/%25/g')
+            echo "::error title=node --test failed::exit $code :: ${excerpt}"
           fi
           exit "$code"
 
@@ -56,7 +61,7 @@ jobs:
         run: |
           mkdir -p "$HOME/.agents" "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini"
           set +e
-          { node bin/install-skill.mjs; echo "=== audit"; node scripts/audit-skill.mjs; } > /tmp/audit.log 2>&1
+          { node bin/install-skill.mjs && echo "=== audit" && node scripts/audit-skill.mjs; } > /tmp/audit.log 2>&1
           code=$?
           cat /tmp/audit.log
           if [ "$code" -ne 0 ]; then
@@ -72,29 +77,47 @@ jobs:
           node -e "require('node:assert/strict').equal(require('/tmp/plan.json').executable, true)"
 
   images:
-    name: Docker build, test, save and reload
+    name: Real Docker builds and reloads (linux/amd64)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      TC_TEST_PLATFORM: linux/amd64
+      TC_REPORT: acceptance.json
+      DOCKER_BUILDKIT: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Core templates and project Dockerfiles
-        env:
-          TC_REPORT: acceptance.json
+      - name: Check native Docker platform and warm base images
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            npm run test:images:all
-          else
+          platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
+          echo "Docker server $platform on $(uname -m)"
+          test "$platform" = "$TC_TEST_PLATFORM"
+          test "$(uname -m)" = x86_64
+          for image in node:22-alpine python:3.12-slim golang:1.22-alpine nginx:alpine; do
+            for attempt in 1 2 3; do
+              if docker pull --platform "$platform" "$image"; then break; fi
+              if [ "$attempt" = 3 ]; then exit 1; fi
+              sleep 10
+            done
+          done
+      - name: Build, smoke, test, save, remove, reload and verify HTTP
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             npm run test:images
+          else
+            npm run test:images:all
           fi
+      - name: Verify case coverage and publish results
+        if: always()
+        run: node tests/acceptance/summary.mjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: docker-acceptance
           path: acceptance.json
-          if-no-files-found: warn
+          if-no-files-found: error
 
   portability:
     name: Portability (${{ matrix.os }}, Node 22)
@@ -119,12 +142,12 @@ jobs:
         shell: bash
         run: |
           set +e
-          { node bin/install-skill.mjs; echo "=== audit"; node scripts/audit-skill.mjs; } > /tmp/audit.log 2>&1
+          { node bin/install-skill.mjs && echo "=== audit" && node scripts/audit-skill.mjs; } > /tmp/audit.log 2>&1
           code=$?
           cat /tmp/audit.log
           if [ "$code" -ne 0 ]; then
-            echo "::error::install/audit failed (exit $code)"
-            grep -E "✗|失败|Error|error|缺口|跳过|没有安装|找不到" /tmp/audit.log | head -n 100 | while IFS= read -r line; do echo "::error::$line"; done
+            excerpt=$(grep -E "✗|通过 |缺口|安装 skill|跳过|没有安装|失败|Error" /tmp/audit.log | tr '\n' '~' | cut -c1-3500 | sed 's/%/%25/g')
+            echo "::error title=install/audit failed::exit $code :: ${excerpt}"
           fi
           exit "$code"
 
@@ -136,7 +159,7 @@ jobs:
           code=$?
           cat /tmp/skill-test.log
           if [ "$code" -ne 0 ]; then
-            echo "::error::skill tests failed (exit $code)"
-            grep -E "^not ok|^  error:|^  actual:|^  expected:|AssertionError|ERR_" -A 4 /tmp/skill-test.log | head -n 120 | while IFS= read -r line; do echo "::error::$line"; done
+            excerpt=$(grep -E "^not ok|^# (tests|pass|fail)" -A 24 /tmp/skill-test.log | head -n 90 | tr '\n' '~' | cut -c1-3500 | sed 's/%/%25/g')
+            echo "::error title=skill tests failed::exit $code :: ${excerpt}"
           fi
           exit "$code"

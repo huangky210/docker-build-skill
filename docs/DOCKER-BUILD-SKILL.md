@@ -144,3 +144,7 @@ tc build ./repo --service api --platform linux/arm64 --health /health \
 ```
 
 运行 `npm test` 检查回归，运行 `npm run test:images:all` 执行[真实镜像验收](../tests/acceptance/README.md)。离线或 Docker 不可用时，不能用扫描通过代替实际镜像验收。隔离安装审计只核对目录、启动器和协议，不代表已在四款客户端中逐一触发。
+
+## 9. GitHub Actions 验收
+
+旧版 83 项测试及 4 个 job 的结果保留在[历史运行](https://github.com/huangky210/docker-build-skill/actions/runs/49453392051)。当前工作流单独检查 Docker 服务端为 `linux/amd64`，随后才在同一环境运行真实镜像验收。推送 main 与手动运行使用全量用例，PR 使用核心用例。工作流会校验每个结果和场景集合，归档 `acceptance.json`，并将关键数据写入运行摘要。失败时请按当前提交的 Annotations 和日志排查。

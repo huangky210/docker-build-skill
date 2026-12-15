@@ -142,7 +142,7 @@ node scripts/audit-skill.mjs
 
 - `npm test` 运行回归套件。Docker 不可用时部分用例会跳过。审计会检查本机的安装内容，使用隔离目录的做法见[交付说明](docs/DOCKER-BUILD-SKILL.md)。
 - `test:images` 和 `test:images:all` 强制使用真实 Docker，逐个验证容器测试、导出、删除标签、回载、镜像 ID、架构和业务接口。另有一例故意让 Go 测试失败，确认不会交付。详见[验收说明](tests/acceptance/README.md)。
-- GitHub Actions 在 Ubuntu 上运行回归、审计和核心镜像验收。手动触发工作流会加入五个自带 Dockerfile 的语言项目，以及 pnpm、Yarn、Flask 和 Node.js 加 Python 四个变体。Ubuntu、macOS、Windows 另跑安装和可移植性测试。
+- GitHub Actions 在 Ubuntu 上运行回归和审计。推送到 main 或手动触发时，在原生 `linux/amd64` 上验收全部 19 个场景。PR 运行核心 10 例。结果见运行摘要、Annotations 和 `docker-acceptance` 归档。Ubuntu、macOS、Windows 另跑安装和可移植性测试。
 
 ## 仓库结构
 
