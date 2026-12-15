@@ -4,12 +4,15 @@ import { appendFile, readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import { core, variants } from './fixtures.mjs';
 import { extended } from './extended.mjs';
+import { frameworks, frameworkProof } from './frameworks.mjs';
 
 const env = process.env;
-const fixtures = env.GITHUB_EVENT_NAME === 'pull_request' ? core : { ...core, ...extended, ...variants };
+const fixtures = env.GITHUB_EVENT_NAME === 'pull_request' ? core : { ...core, ...extended, ...variants, ...frameworks };
 const expected = Object.keys(fixtures);
 const platform = env.TC_TEST_PLATFORM || 'linux/amd64';
 const report = JSON.parse(await readFile(env.TC_REPORT || 'acceptance.json', 'utf8'));
+if (env.GITHUB_SHA) assert.equal(report.commit, env.GITHUB_SHA);
+if (env.GITHUB_RUN_ID) assert.equal(report.runId, env.GITHUB_RUN_ID);
 const byName = new Map(report.cases.map((entry) => [entry.name, entry]));
 const message = (text) => String(text).replaceAll('%','%25').replaceAll('\r','%0D').replaceAll('\n','%0A');
 const rows = [];
@@ -34,6 +37,11 @@ for (const name of expected) {
       assert.equal(r.generated, true);
       assert.equal(r.dockerfile, false);
     }
+    if (Object.hasOwn(frameworks, name)) {
+      const marker = frameworkProof(name, r.startCommand, r.command, r.proof);
+      assert.equal(r.proof, marker);
+      assert.ok(r.generated && !r.dockerfile);
+    }
     if (f.negative) {
       assert.equal(r.expectedFailure, 'test');
       assert.ok(r.testExit > 0 && !r.exported && r.preservedTag);
@@ -47,7 +55,7 @@ for (const name of expected) {
     rows.push('| ' + [name, r.testStage, r.testExit, r.smoke, result, r.imageId.slice(7,19)].join(' | ') + ' |');
     // Exclude console output and request headers from annotations.
     const { name: id, stack, generated, dockerfileSha256, imageId, testStage, testExit, smoke, sha256, response, sameImage, expectedFailure, preservedTag, exported } = r;
-    results.push({ name: id, stack, generated, dockerfileSha256, imageId, testStage, testExit, smoke, sha256, response, sameImage, expectedFailure, preservedTag, exported });
+    results.push({ name: id, ...(r.proof && { proof: r.proof, startCommand: r.startCommand, command: r.command }), stack, generated, dockerfileSha256, imageId, testStage, testExit, smoke, sha256, response, sameImage, expectedFailure, preservedTag, exported });
   } catch (error) {
     failed.push(name);
     rows.push('| ' + name + ' | — | — | — | failed | — |');
@@ -56,12 +64,13 @@ for (const name of expected) {
 }
 const title = platform + ' · ' + results.length + '/' + expected.length + ' image scenarios';
 const markdown = ['## ' + title, '', 'Docker ' + report.engine + ' · Node ' + report.node, '',
+  ...results.filter((r) => r.proof).map((r) => '- ' + r.name + ' · ' + r.proof), '',
   '| Case | Test stage | Exit | Smoke | Delivery | Image ID |', '|---|---|---:|---|---|---|', ...rows, ''].join('\n');
 if (env.GITHUB_STEP_SUMMARY) await appendFile(env.GITHUB_STEP_SUMMARY, markdown + '\n');
 console.log(markdown);
 for (let i = 0; i < results.length; i += 4) {
   console.log('::notice title=Verified images ' + (i / 4 + 1) + '::' + message(JSON.stringify({
-    platform: report.platform, engine: report.engine, node: report.node, cases: results.slice(i, i + 4),
+    commit: report.commit, runId: report.runId, platform: report.platform, engine: report.engine, node: report.node, cases: results.slice(i, i + 4),
   })));
 }
 assert.equal(report.platform, platform);

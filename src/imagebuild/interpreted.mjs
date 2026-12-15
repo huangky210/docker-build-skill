@@ -48,6 +48,9 @@ export async function inspectRuby(dir, analysis, excludeDirs = []) {
   const locked = await files.file('Gemfile.lock');
   // 大清单不做文本推断，仍交由包管理器完整处理。
   const bundled = manifest !== null && (locked || manifest === undefined || Boolean(gems));
+  // 常见 Rails 依赖（如 bigdecimal、psych）及 Puma 会在 Alpine 上编译原生扩展。
+  const nativeGems = bundled && /^\s*gem\s*(?:\(\s*)?['"](?:rails|railties|actionpack|activesupport|puma|bigdecimal|psych|nokogiri)['"]/m.test(gems);
+  if (nativeGems) notes.push('使用默认 Bundler 安装时，Alpine 临时安装原生扩展编译工具。手工指定系统包时请自行包含编译依赖。');
   const prefix = bundled ? 'bundle exec ' : '';
   let install = bundled ? (locked ? 'BUNDLE_FROZEN=true bundle install' : 'bundle install') : null;
   let entry, command, port;
@@ -79,7 +82,7 @@ export async function inspectRuby(dir, analysis, excludeDirs = []) {
   if (!command) notes.push('未识别 Ruby 服务入口，请通过 --start 提供监听 0.0.0.0 的启动命令。');
   return {
     baseImage: LIBRARY + 'ruby:3.3-alpine', manager: bundled ? 'bundler' : null,
-    install, start: command ? prefix + command : null, startFrom: entry, entry, port, notes,
+    install, start: command ? prefix + command : null, startFrom: entry, entry, port, nativeGems, notes,
   };
 }
 
@@ -124,7 +127,7 @@ export async function inspectPhp(dir, analysis, excludeDirs = []) {
 }
 
 // 清单可能指向本地 gem、Composer path 包或构建脚本。先复制完整项目再安装依赖。
-function render({ plan, lines, run, jsonCmd, systemSteps, family }, php) {
+function render({ plan, meta, lines, run, jsonCmd, systemSteps, family }, php) {
   const base = plan.value('baseImage');
   const install = plan.value('installCommand');
   const build = plan.value('buildCommand');
@@ -136,7 +139,11 @@ function render({ plan, lines, run, jsonCmd, systemSteps, family }, php) {
     lines.push('COPY --from=' + LIBRARY + 'composer:2 /usr/bin/composer /usr/local/bin/composer');
   }
   lines.push('COPY . .');
-  if (install) lines.push(run(install));
+  if (!php && family === 'alpine' && meta?.nativeGems && !plan.systemEdited && install === meta.install) {
+    // 在同一层移除临时依赖，保留已安装的 gem 和项目显式依赖的系统包。
+    lines.push(run('apk add --no-cache --virtual .tc-ruby-build build-base linux-headers yaml-dev zlib-dev && '
+      + install + ' && apk del .tc-ruby-build'));
+  } else if (install) lines.push(run(install));
   if (build) lines.push(run(build));
   lines.push('ENV PORT=' + port, 'EXPOSE ' + port, jsonCmd(start));
 }

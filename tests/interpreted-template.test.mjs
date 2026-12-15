@@ -4,6 +4,10 @@ import path from 'node:path';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { inspectPhp, inspectRuby, renderPhp, renderRuby } from '../src/imagebuild/interpreted.mjs';
+import { scanSource } from '../src/imagebuild/scan.mjs';
+import { buildPlan, validatePlan } from '../src/imagebuild/plan.mjs';
+import { renderDockerfile } from '../src/imagebuild/dockerfile.mjs';
+import { rubyFrameworks } from './acceptance/ruby-frameworks.mjs';
 
 async function project(t, files) {
   const root = await mkdtemp(path.join(tmpdir(), 'tc-interpreted-'));
@@ -61,6 +65,35 @@ test('Ruby 在复制本地 gem 后用 Bundler 安装，Rails 优先于 Rack，�
   await writeFile(path.join(root, 'Gemfile'), "gem 'puma'");
   assert.match((await inspectRuby(root, {}, ['bin'])).start, /^bundle exec puma /);
 });
+
+for (const [framework, fixture] of Object.entries(rubyFrameworks)) {
+  test(framework + ' 由源码自动推断 Ruby 模板、HTTP 路径和运行镜像测试', async (t) => {
+    const root = await project(t, fixture.files);
+    const scan = await scanSource(root);
+    assert.equal(scan.stack, 'ruby');
+    assert.equal(scan.hasDockerfile, false);
+    assert.deepEqual(fixture.args, ['--port', '8181', '--test', 'bundle exec ruby verify.rb']);
+    const overrides = { port: fixture.args[1], testCommand: fixture.args[3] };
+    const plan = buildPlan({ scan, overrides, sourceLabel: root });
+    assert.deepEqual(validatePlan(plan), []);
+    assert.equal(plan.testStage, 'runtime');
+    assert.equal(plan.value('healthPath'), '/health');
+    const output = renderDockerfile(plan);
+    assert.match(output, /ENV PORT=8181\nEXPOSE 8181/);
+    assert.match(output, /bundle install/);
+    if (framework === 'rails') {
+      assert.match(output, /bundle exec ruby bin\/rails server/);
+      assert.match(output, /apk add .*build-base.*yaml-dev.*&& bundle install && apk del \.tc-ruby-build/);
+      for (const custom of [{ systemPackages: 'git' }, { installCommand: 'bundle install --local' }]) {
+        const manual = buildPlan({ scan, overrides: { ...overrides, ...custom }, sourceLabel: root });
+        assert.doesNotMatch(renderDockerfile(manual), /\.tc-ruby-build/);
+      }
+    } else {
+      assert.match(output, /bundle exec rackup .* config\.ru/);
+      assert.doesNotMatch(output, /apk add/);
+    }
+  });
+}
 
 test('PHP 空依赖项目不拉 Composer，优先选择公共目录和路由文件', async (t) => {
   const root = await project(t, {

@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { inspectJava, renderJava } from '../src/imagebuild/java.mjs';
+import { javaFrameworks } from './acceptance/java-frameworks.mjs';
 
 const main = 'public class Main { public static void main(String[] args) {} }';
 const app = 'package com.example;\n' + main;
@@ -155,4 +156,25 @@ test('入口和项目清单不能通过符号链接跳出构建根', { skip: pro
   const meta = await inspectJava(path.join(dir, 'app'));
   assert.equal(meta.manager, 'javac');
   assert.equal(meta.start, null);
+});
+
+test('Gradle 与 Spring Boot 验收源码只指定端口，自动选择 Java 21、测试命令与运行入口', async (t) => {
+  for (const [name, fixture] of Object.entries(javaFrameworks)) {
+    assert.deepEqual(fixture.args, ['--port', '8181']);
+    assert.ok(!Object.keys(fixture.files).some((file) => /(^|\/)Dockerfile$/i.test(file)));
+    const meta = await inspectJava(await project(t, fixture.files));
+    const text = render(meta, { port: fixture.port });
+    assert.match(text, /eclipse-temurin:21-jre[\s\S]+ENV PORT=8181\nEXPOSE 8181/);
+    if (name === 'gradle') {
+      assert.match(meta.baseImage, /gradle:8-jdk21$/);
+      assert.equal(meta.test, 'gradle --no-daemon test');
+      assert.match(meta.start, /demo\.OrderServer$/);
+    } else {
+      assert.equal(name, 'spring-boot');
+      assert.match(meta.baseImage, /maven:3\.9-eclipse-temurin-21$/);
+      assert.equal(meta.test, 'mvn -B -ntp test');
+      assert.equal(meta.start, 'java -jar app.jar');
+      assert.match(text, /BOOT-INF\/classes\/[\s\S]+ENV SERVER_PORT=8181/);
+    }
+  }
 });

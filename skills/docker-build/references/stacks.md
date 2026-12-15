@@ -77,6 +77,8 @@ tc build ./repo --service services/api --yes --port 9018 --health /health
 - 无构建工具的简单项目用 `javac` 将源码编译到 `classes/`。Maven 或 Gradle 项目默认从 `src/main/java/` 识别主类，编译后通过 classpath 启动。发现 Java 测试源码时为 Maven 或 Gradle 生成测试命令。
 - 检测到 Spring Boot 构建插件时，默认查找唯一包含 `BOOT-INF/classes/` 的 jar，运行 `java -jar app.jar`。核对 `server.port` 和实际监听地址。多个主类、聚合 POM、WAR 或自定义输出目录可能需要手工指定命令或提供 Dockerfile。
 
+普通 Gradle 模板通过临时初始化脚本收集运行时依赖，最终镜像包含编译类、资源和依赖。Spring Boot 模板会向运行镜像写入 `SERVER_PORT`，使显式 `--port` 覆盖生效。验收时确认 Gradle 或 Maven 的测试日志中确有测试执行，检查 `NO-SOURCE`、跳过或零测试的情况。
+
 若纯 Java 项目的 `Main` 可接收 `test` 参数并以退出码表示结果，可这样验证。
 
 ```sh
@@ -88,7 +90,7 @@ tc build ./java-api --yes --port 8080 --health /health --test 'java -cp classes 
 
 - 默认使用 Ruby 3.3 Alpine。非空的 Gemfile 使用 Bundler，发现 `Gemfile.lock` 时用冻结模式安装。先复制项目再装依赖，服务目录内的本地 path gem 也能参与安装。
 - 优先检查 Rails 的 `bin/rails` 或 Rails 应用配置，再检查 Rack 的 `config.ru`，最后尝试 `server.rb`、`app.rb` 和 `main.rb`。Rack 项目请核对 Puma 或 rackup 及服务器依赖。只有 `config.ru` 且未使用 Bundler 时会安装 rackup 和 WEBrick。
-- Rails、Rack 启动命令使用 `$PORT`。普通 Ruby 脚本需自行读取端口并监听容器外可访问的地址。原生扩展需要相应编译库，Rails 密钥、数据库与资产编译由项目配置。已有 RSpec 套件时可指定 `--test 'bundle exec rspec'`。
+- Rails、Rack 启动命令使用 `$PORT`。普通 Ruby 脚本需自行读取端口并监听容器外可访问的地址。Alpine 默认通过 Bundler 安装时，若 Gemfile 声明了 Rails、railties、Puma 等常见原生依赖，模板会临时安装编译工具并在同一层清理。自定义安装命令或系统包需自行配齐编译依赖和运行库。Rails 密钥、数据库与资产编译由项目配置。已有 RSpec 套件时可指定 `--test 'bundle exec rspec'`。
 
 ## PHP
 

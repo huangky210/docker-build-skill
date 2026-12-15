@@ -51,6 +51,7 @@ tc build ./repo --service services/api --dry-run --json
 - 平台支持 `linux/amd64`、`linux/arm64`。确认部署目标，本机验收说明实际测试架构。提交明确的版本标签，避免替换他人镜像。
 - `healthCandidates` 列出候选路径。终端可输入编号。优先使用真实 HTTP 健康接口，`--health none` 使用 TCP。HTTP 和 TCP 都不能替代业务返回值校验。
 - 优先采用选中服务自带的 Dockerfile，保留其构建步骤和项目忽略规则。没有 Dockerfile 时，自动模板覆盖 Node.js、Python、Go、静态站点、Java、Ruby、PHP、Rust 和 .NET。生成模板会合并默认规则与项目 `.dockerignore`，按基础镜像的包管理器安装支持的系统包。
+- Gradle 项目要核对运行时类路径，Spring Boot 要核对可执行 jar 与 `SERVER_PORT`。Rails 与 Rack 可能同时存在 `config.ru`，检测到 Rails 应用时优先使用 Rails 入口。
 - 核对 Java 主类和构建工具、Cargo 二进制入口、.NET 目标框架与程序集，以及 Ruby、PHP 的包管理器和服务入口。入口不唯一或产物位置不确定时，按[各栈构建规则](references/stacks.md)补齐 `--compile` 和 `--start`，再检查计划。PHP 内置服务器仅用于开发验证。
 
 ### 3. 构建、冒烟和测试

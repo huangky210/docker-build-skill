@@ -7,6 +7,7 @@ npm run test:images
 node tests/acceptance/run.mjs go go-fail
 node tests/acceptance/run.mjs --extended
 node tests/acceptance/run.mjs --variants
+npm run test:images:frameworks
 TC_REPORT=acceptance.json npm run test:images:all
 ```
 
@@ -27,6 +28,12 @@ TC_REPORT=acceptance.json npm run test:images:all
 | `pnpm`、`yarn` | 使用项目声明的包管理器安装、编译、启动和执行 Node 测试 |
 | `flask` | 非默认实例名、端口 8216、Flask 测试客户端及恢复后的业务请求 |
 | `mixed` | Node 服务中安装 Python 和辅助依赖。验证 Node 产物与 Python 包版本 |
+| `gradle` | 用 Gradle 8 和 JDK 21 构建，验证 JUnit 订单计算测试实际通过，使用 JRE 运行 HTTP 服务 |
+| `spring-boot` | Maven 打包 Spring Boot Web，从可执行 jar 启动，覆盖默认端口，验证 JUnit 运行、失败与跳过数 |
+| `rails` | 启动 Rails 7.2 API 服务，验证路由、控制器响应头与正文 |
+| `rack` | 由 rackup 加载 config.ru，验证健康、业务及 404 响应 |
+
+框架组禁止自带 Dockerfile 及覆盖镜像、安装、编译和启动命令。Java 样例仅传入端口，Ruby 样例另传测试命令。除了容器退出码，报告还校验框架对应的断言输出并记录在 `proof` 中。四例均需能连接依赖源，包括 Maven Central、RubyGems 和 Alpine 包仓库。全量运行共 24 例，含 1 个预期失败控制。
 
 核心十例使用 Node 22 Alpine、Python 3.12 slim、Go 1.22 Alpine 和 nginx Alpine。四个变体用例还需访问 npm、Alpine 和 PyPI。六个扩展用例覆盖五种新增模板。样例不含 Dockerfile，仅指定端口及必要的测试命令，构建使用 Docker Official Images 的公共 ECR 仓库与 Microsoft Container Registry，Maven 还需下载构建插件。验收会核对语言、自动生成标记与测试阶段。各自的具体标签见 `fixtures.mjs`、`extended.mjs` 与自动模板。
 

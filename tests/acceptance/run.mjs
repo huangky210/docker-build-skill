@@ -12,6 +12,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import { core, variants } from './fixtures.mjs';
 import { extended } from './extended.mjs';
+import { frameworks, frameworkProof } from './frameworks.mjs';
 
 const cli = fileURLToPath(new URL('../../bin/toolchain.mjs', import.meta.url));
 const invoke = promisify(execFile);
@@ -21,12 +22,13 @@ async function exec(command, args, timeout = 180000) {
 const docker = (...args) => exec('docker', args);
 const startedAt = new Date().toISOString();
 const platform = process.env.TC_TEST_PLATFORM || await docker('version','--format','{{.Server.Os}}/{{.Server.Arch}}');
-const all = { ...core, ...extended, ...variants };
+const all = { ...core, ...extended, ...variants, ...frameworks };
 const requested = process.argv.slice(2);
 const groups = {
   '--all': Object.keys(all),
   '--extended': Object.keys(extended),
   '--variants': Object.keys(variants),
+  '--frameworks': Object.keys(frameworks),
 };
 const names = requested.length
   ? requested.flatMap((name) => Object.hasOwn(groups, name) ? groups[name] : [name])
@@ -75,6 +77,9 @@ async function verify(name, data) {
     if (data.autoStack) {
       assert.equal(plan.stack, data.autoStack);
       assert.equal(plan.hasDockerfile, false);
+      assert.deepEqual(plan.edited.filter((key) => !['port','tag','platform','testCommand'].includes(key)), []);
+      assert.ok(args.length % 2 === 0 && args.every((arg, i) => i % 2 === 1 || ['--port','--test'].includes(arg)),
+        'unexpected fixture overrides');
       assert.ok(!Object.keys(files).some((file) => /(^|\/)Dockerfile$/i.test(file)));
       for (const key of ['baseImage', 'startCommand', 'testCommand']) {
         assert.ok(plan.items.find((i) => i.key === key).value, name + ': ' + key);
@@ -94,7 +99,9 @@ async function verify(name, data) {
     assert.equal(result.test?.stage, stage);
     if (!plan.hasDockerfile) assert.match(result.dockerfile, /^FROM /m);
     const dockerfileSha256 = result.dockerfile && createHash('sha256').update(result.dockerfile).digest('hex');
-    const record = { name, platform, baseImage: plan.items.find((item) => item.key === 'baseImage').value,
+    const startCommand = plan.items.find((item) => item.key === 'startCommand').value;
+    const proof = frameworkProof(name, startCommand, result.test.command, result.test.tail);
+    const record = { name, platform, ...(proof && { startCommand, proof }), baseImage: plan.items.find((item) => item.key === 'baseImage').value,
       stack: plan.stack, generated: Boolean(result.dockerfile), dockerfileSha256, languages: plan.languages, dockerfile: plan.hasDockerfile, service: plan.service,
       imageId: result.imageId, sizeBytes: result.sizeBytes, port, health, smoke: result.smoke.detail,
       testStage: result.test.stage, command: result.test.command, testExit: result.test.code,
@@ -151,7 +158,7 @@ for (const name of new Set(names)) {
     process.exitCode = 1;
   }
   if (process.env.TC_REPORT) {
-    const report = { startedAt, updatedAt: new Date().toISOString(), node: process.version, engine, platform, cases: trace };
+    const report = { commit: process.env.GITHUB_SHA, runId: process.env.GITHUB_RUN_ID, startedAt, updatedAt: new Date().toISOString(), node: process.version, engine, platform, cases: trace };
     await writeFile(process.env.TC_REPORT, JSON.stringify(report, null, 2) + '\n');
   }
 }

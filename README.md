@@ -156,14 +156,16 @@ node bin/toolchain.mjs build ./rust-service --yes --tag rust-service:local \
 npm test
 npm run test:images
 node tests/acceptance/run.mjs --extended
+npm run test:images:frameworks
 TC_REPORT=acceptance.json npm run test:images:all
 node scripts/audit-skill.mjs
 ```
 
 - `npm test` 运行回归套件。Docker 不可用时部分用例会跳过。审计会检查本机的安装内容，使用隔离目录的做法见[交付说明](docs/DOCKER-BUILD-SKILL.md)。
 - `test:images` 和 `test:images:all` 强制使用真实 Docker，逐个验证容器测试、导出、删除标签、回载、镜像 ID、架构和业务接口。另有一例故意让 Go 测试失败，确认不会交付。详见[验收说明](tests/acceptance/README.md)。
-- 全量验收设计为 20 个场景，含核心 10 例、扩展 6 例和变体 4 例。`--extended` 用没有 Dockerfile 的样例验证五种新增模板。Java 分别走纯 `javac` 和 Maven，其余四例为 Ruby、PHP、Rust 和 .NET。
-- GitHub Actions 在 Ubuntu 上运行回归和审计。推送到 `main`、`ci/verify-docker-*` 或手动触发时，在原生 `linux/amd64` 上执行全量验收。PR 运行核心 10 例。结果见运行摘要、Annotations 和 `docker-acceptance` 归档。Ubuntu、macOS、Windows 另跑安装和可移植性测试。
+- 全量验收包含 24 个场景，含核心 10 例、扩展 6 例、变体 4 例及框架 4 例。`--extended` 用没有 Dockerfile 的样例验证五种新增模板。Java 分别走纯 `javac` 和 Maven，其余四例为 Ruby、PHP、Rust 和 .NET。
+- `npm run test:images:frameworks` 从源码构建 Gradle、Spring Boot Web、Rails API 和 Rack 服务。四个项目都没有 Dockerfile，安装、编译和启动命令由模板推断。验收要求 Java 运行 JUnit，Ruby 执行路由或控制器断言。
+- GitHub Actions 在 Ubuntu 上运行回归和审计。推送到 `main`、`ci/verify-docker-*` 或手动触发时，在原生 `linux/amd64` 和 `linux/arm64` 上分别执行全量验收。PR 在两个架构运行核心 10 例。结果见运行摘要、Annotations 及 `docker-acceptance-amd64`、`docker-acceptance-arm64` 归档。Ubuntu、macOS、Windows 另跑安装和可移植性测试。
 
 ## 仓库结构
 

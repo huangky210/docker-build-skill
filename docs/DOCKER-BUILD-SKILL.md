@@ -148,14 +148,17 @@ tc build ./repo --service api --platform linux/arm64 --health /health \
 
 运行 `npm test` 检查回归，运行 `npm run test:images:all` 执行[真实镜像验收](../tests/acceptance/README.md)。离线或 Docker 不可用时，不能用扫描通过代替实际镜像验收。隔离安装审计只核对目录、启动器和协议，不代表已在四款客户端中逐一触发。
 
-全量计划包含 20 个场景。核心 10 例覆盖基础模板、多服务、自有 Dockerfile 与预期测试失败，4 个变体验证 pnpm、Yarn、Flask 和混合依赖。扩展 6 例使用无 Dockerfile 的代码，分别验证纯 javac、Maven、Ruby、PHP、Rust 和 .NET。可从仓库根目录单独执行扩展组。
+全量计划包含 24 个场景。核心 10 例覆盖基础模板、多服务、自有 Dockerfile 与预期测试失败，4 个变体验证 pnpm、Yarn、Flask 和混合依赖。扩展 6 例使用无 Dockerfile 的代码，分别验证纯 javac、Maven、Ruby、PHP、Rust 和 .NET。另有 4 例框架服务覆盖 Gradle、Spring Boot Web、Rails API 和 Rack。可从仓库根目录单独执行扩展组或框架组。
 
 ```sh
 TC_REPORT=extended.json node tests/acceptance/run.mjs --extended
+TC_REPORT=frameworks.json npm run test:images:frameworks
 ```
 
 检查报告中的测试阶段和退出码。正向场景还需核对导出摘要、回载后的镜像 ID 与平台，以及服务接口返回的业务结果。测试范围以本次实际运行的场景和架构为准。
 
 ## 9. GitHub Actions 验收
 
-旧版 83 项测试及 4 个 job 的结果保留在[历史运行](https://github.com/huangky210/docker-build-skill/actions/runs/49453392051)。当前工作流单独检查 Docker 服务端为 `linux/amd64`，随后才在同一环境运行真实镜像验收。推送 main 与手动运行使用全量用例，PR 使用核心用例。工作流会校验每个结果和场景集合，归档 `acceptance.json`，并将关键数据写入运行摘要。失败时请按当前提交的 Annotations 和日志排查。
+镜像任务在 x86_64 和 aarch64 两种原生 Ubuntu 运行器上并行执行，分别检查机器类型和 Docker 服务端架构。推送到 `main`、`ci/verify-docker-*` 或手动触发会执行全量验收，PR 执行核心组。每个架构的 `acceptance.json` 单独归档。核对运行摘要中的场景数、测试断言和提交哈希。失败时按对应架构的注解及日志排查。
+
+工作流通过完整提交哈希固定 checkout、setup-node 和 upload-artifact。这些 Action 使用 Node.js 24，项目测试使用 Node.js 22。升级依赖时检查每个 Action 的 `action.yml` 中的 `runs.using`，同步更新版本注释，然后核对所有任务的运行注解。
