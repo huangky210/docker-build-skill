@@ -41,13 +41,29 @@ jobs:
           [ "$ok" = "1" ] || { echo "docker pull failed"; exit 1; }
 
       - name: Tests (node --test)
-        run: node --test tests/*.test.mjs
+        run: |
+          set +e
+          node --test tests/*.test.mjs > /tmp/test.log 2>&1
+          code=$?
+          tail -n 120 /tmp/test.log
+          if [ "$code" -ne 0 ]; then
+            echo "::error::node --test failed (exit $code)"
+            grep -E "^not ok|^  error:|^  actual:|^  expected:|AssertionError|ERR_|^# (tests|pass|fail)" -A 4 /tmp/test.log | head -n 160 | while IFS= read -r line; do echo "::error::$line"; done
+          fi
+          exit "$code"
 
       - name: Install skill to all hosts & audit
         run: |
           mkdir -p "$HOME/.agents" "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini"
-          node bin/install-skill.mjs
-          node scripts/audit-skill.mjs
+          set +e
+          { node bin/install-skill.mjs; echo "=== audit"; node scripts/audit-skill.mjs; } > /tmp/audit.log 2>&1
+          code=$?
+          cat /tmp/audit.log
+          if [ "$code" -ne 0 ]; then
+            echo "::error::install/audit failed (exit $code)"
+            grep -E "✗|失败|Error|error|缺口|跳过|没有安装" /tmp/audit.log | head -n 100 | while IFS= read -r line; do echo "::error::$line"; done
+          fi
+          exit "$code"
 
       - name: CLI smoke
         run: |
@@ -70,12 +86,31 @@ jobs:
           node-version: '22'
 
       - name: Create host dirs & install skill
+        shell: bash
         run: node -e "const fs=require('fs'),os=require('os'),path=require('path');for(const d of ['.agents','.claude','.codex','.gemini'])fs.mkdirSync(path.join(os.homedir(),d),{recursive:true});"
 
       - name: Install & audit
+        shell: bash
         run: |
-          node bin/install-skill.mjs
-          node scripts/audit-skill.mjs
+          set +e
+          { node bin/install-skill.mjs; echo "=== audit"; node scripts/audit-skill.mjs; } > /tmp/audit.log 2>&1
+          code=$?
+          cat /tmp/audit.log
+          if [ "$code" -ne 0 ]; then
+            echo "::error::install/audit failed (exit $code)"
+            grep -E "✗|失败|Error|error|缺口|跳过|没有安装|找不到" /tmp/audit.log | head -n 100 | while IFS= read -r line; do echo "::error::$line"; done
+          fi
+          exit "$code"
 
       - name: Skill packaging & portability tests
-        run: node --test tests/skill-packaging.test.mjs tests/skill-portability.test.mjs
+        shell: bash
+        run: |
+          set +e
+          node --test tests/skill-packaging.test.mjs tests/skill-portability.test.mjs > /tmp/skill-test.log 2>&1
+          code=$?
+          cat /tmp/skill-test.log
+          if [ "$code" -ne 0 ]; then
+            echo "::error::skill tests failed (exit $code)"
+            grep -E "^not ok|^  error:|^  actual:|^  expected:|AssertionError|ERR_" -A 4 /tmp/skill-test.log | head -n 120 | while IFS= read -r line; do echo "::error::$line"; done
+          fi
+          exit "$code"
