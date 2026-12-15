@@ -180,7 +180,7 @@ tc build-serve --port 4830
 | CLI 交互 E2E（伪 TTY） | 逐项确认并覆盖关键字段（健康候选编号→`/api/health`、tag、平台）构建成功；选择「逐项修改其它字段」改语言（多语言）/前端依赖/环境变量/测试命令并构建成功；失败后「忽略探活继续」真正重跑并跑测试；缺 env 时给 env 文件重试成功 |
 | Web 交互 E2E（headless Chrome + CDP） | 扫描多语言项目（`Node.js + Python`）→ 语言 chips 点选 Go 成 `Node.js + Python + Go`、展开前端/后端依赖面板（react / express+fastapi+uvicorn / Python 清单）、清空 Python 依赖、改 `装依赖` 为 `echo skip-deps`、改环境变量、点选健康候选 `/api/health`、改 tag 与平台 → 构建成功；Dockerfile 验证人工覆盖生效（`类型：Node.js + Python + Go`、`RUN sh -c "echo skip-deps"`、无 pip/requirements）；**改源码路径**后按新源码重扫（tag 从 `other-web-e2e:1.0.0` 变 `other2-web-e2e:3.0.0`、冒烟 `/health`）；浏览器上传 `.tar.gz`→自动扫描并显示多语言/依赖面板；失败决策面板（retry-env/retry-health/skip-smoke/abort）→跳过探活后重跑并测试通过；「中断」清理；页面 0 异常 |
 | 本仓库自包含验证 | 从 GitHub clone → 临时 HOME 安装四宿主 → 审计 41/41 → 四宿主启动器各自 dry-run 示例成功；仓库零外部依赖（无需 `npm install`）；示例 `examples/hello-api` 的扫描/构建用例通过 |
-| CI（GitHub Actions） | `.github/workflows/ci.yml`：Ubuntu 上预拉 `node:22-alpine` → 全量测试 → 四宿主安装 + 41 项审计 → CLI 冒烟；Ubuntu / macOS / Windows 三平台跑安装 + 审计 + 技能打包/可移植性测试（无需 Docker） |
+| CI（GitHub Actions） | `.github/workflows/ci.yml`：Ubuntu 上预拉 `node:22-alpine` → 全量 83 项测试 → 四宿主安装 + 41 项审计 → CLI 冒烟；Ubuntu / macOS / Windows 三平台跑安装 + 审计 + 技能打包/可移植性测试（无需 Docker）。**已验证通过**（4 个 job 全绿） |
 | 许可证 | MIT（[LICENSE](../LICENSE)）；`package.json` 声明 `"license": "MIT"` |
 | 浏览器交互 E2E 说明 | 以上 CLI/Web E2E 在完整开发仓库上跑过；本仓库保留同一套引擎与测试（项目专属用例已移除，改为自包含 fixture，`node --test` 可在任意 clone 目录独立运行） |
 | 收尾清理 | 自测镜像、`tc-smoke-*` 容器、临时目录、Docker 构建缓存清理；不动其它项目的镜像/交付包/在用容器 |

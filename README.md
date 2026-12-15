@@ -143,6 +143,8 @@ node scripts/audit-skill.mjs       # 41 项：结构/元数据/触发/安装/交
 - `Tests & audit (Ubuntu, Node 22)`：预拉 `node:22-alpine` → 全量 83 项测试（真实构建/冒烟/测试）→ 安装四宿主 + 41 项审计 → CLI 冒烟。
 - `Portability (ubuntu / macos / windows, Node 22)`：创建宿主目录 → 安装技能 → 审计 → 技能打包与可移植性测试（无需 Docker）；验证 Windows `tc.cmd`/路径注入与 macOS/Linux 的 Node 启动器。
 
+最近一次运行：**4 个 job 全部通过**（Ubuntu 全量测试 + 审计；macOS / Windows / Linux 可移植性）。CI 失败时会把失败摘录写进 job 的 Annotations，便于定位。
+
 - `tests/imagebuild*.test.mjs`：扫描、计划、分组、Dockerfile 生成、真实构建/冒烟/测试、失败决策、交互式伪 TTY、多语言/依赖分层/全字段覆盖、TCP 探活、真实样例。
 - `tests/build-web.test.mjs`：Web API（计划/构建/失败重试/上传/中断）与页面静态检查。
 - `tests/skill-packaging.test.mjs` / `tests/skill-portability.test.mjs`：技能打包/审计、四宿主安装与逐字节一致、Node 启动器解析顺序、文档链接与平台说明。
