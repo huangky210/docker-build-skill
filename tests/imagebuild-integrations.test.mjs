@@ -4,10 +4,10 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, rm, link, symlink, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { buildInputs, runtimeNetwork, runtimeRedactor } from '../src/imagebuild/inputs.mjs';
-import { renderDockerfile, stageContext } from '../src/imagebuild/dockerfile.mjs';
-import { scanSource } from '../src/imagebuild/scan.mjs';
-import { buildPlan, validatePlan } from '../src/imagebuild/plan.mjs';
+import { buildInputs, runtimeNetwork, runtimeRedactor } from '../skills/docker-build/src/imagebuild/inputs.mjs';
+import { renderDockerfile, stageContext } from '../skills/docker-build/src/imagebuild/dockerfile.mjs';
+import { scanSource } from '../skills/docker-build/src/imagebuild/scan.mjs';
+import { buildPlan, validatePlan } from '../skills/docker-build/src/imagebuild/plan.mjs';
 import { integrations, integrationProof } from './acceptance/integrations.mjs';
 
 async function project(t, files) {

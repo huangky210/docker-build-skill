@@ -1,8 +1,8 @@
 // 可移植性：四宿主安装/跳过/卸载（独立 HOME）、四份内容逐字节一致、
-// Node 启动器解析顺序（环境变量 > 项目内 toolchain/ > 安装记录）、缺失指引、四宿主启动器可运行。
+// 四宿主使用自带工具链，删除原仓库后仍可使用，且不信任调用者工作目录。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, writeFile, rm, stat } from 'node:fs/promises';
+import { cp, mkdtemp, mkdir, readFile, writeFile, rm, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -12,7 +12,6 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SKILL_DIR = path.join(ROOT, 'skills', 'docker-build');
 const INSTALLER = path.join(ROOT, 'bin', 'install-skill.mjs');
-const LAUNCHER_TEMPLATE = path.join(ROOT, 'bin', 'tc-launcher.mjs');
 const HOSTS = ['.agents', '.claude', '.codex', '.gemini'];
 
 function run(args, { env = {}, cwd = ROOT } = {}) {
@@ -56,22 +55,18 @@ test('安装器：四宿主安装、只装指定宿主、跳过不存在的宿�
       assert.match(await readFile(path.join(dir, 'bin', 'tc.cmd'), 'utf8'), /node .*%~dp0tc/);
       const record = JSON.parse(await readFile(path.join(dir, 'toolchain.json'), 'utf8'));
       assert.equal(record.skill, 'docker-build');
-      assert.equal(record.envHome, 'DOCKER_BUILD_TOOLCHAIN_HOME');
-      assert.equal(record.toolchain, ROOT, 'toolchain.json 应记录仓库根目录');
+      assert.equal(record.schema, 2);
+      assert.equal(record.toolchain, undefined, '记录不依赖仓库绝对路径');
+      for (const file of ['bin/toolchain.mjs', 'src/imagebuild/cli.mjs', 'src/lib/fs.mjs', 'web-build/index.html']) {
+        assert.ok(record.managedFiles.includes(file));
+      }
+      for (const file of record.managedFiles) {
+        assert.deepEqual(await readFile(path.join(dir, file)), await readFile(path.join(SKILL_DIR, file)), file);
+      }
       // Windows 上 chmod 不生效（无 POSIX exec 位），只在 POSIX 平台断言
       if (process.platform !== 'win32') {
         const mode = (await stat(path.join(dir, 'bin', 'tc'))).mode;
         assert.ok((mode & 0o111) !== 0, 'bin/tc 应可执行');
-      }
-    }
-
-    // 内容与源逐字节一致
-    const srcSkill = await readFile(path.join(SKILL_DIR, 'SKILL.md'), 'utf8');
-    for (const host of HOSTS) {
-      const dir = await installed(home, host);
-      assert.equal(await readFile(path.join(dir, 'SKILL.md'), 'utf8'), srcSkill);
-      for (const ref of ['stacks.md', 'failure-playbook.md']) {
-        assert.equal(await readFile(path.join(dir, 'references', ref), 'utf8'), await readFile(path.join(SKILL_DIR, 'references', ref), 'utf8'));
       }
     }
 
@@ -133,63 +128,42 @@ test('四宿主启动器：从任意目录调用都能找到工具链并跑只�
   }
 });
 
-test('启动器解析顺序：环境变量 > 项目内 toolchain/ > 安装记录；缺工具链给出明确指引', async () => {
-  const home = await makeHome();
-  const base = await mkdtemp(path.join(tmpdir(), 'db-skill-order-'));
-  try {
-    const install = await run([INSTALLER], { env: { HOME: home } });
-    assert.equal(install.code, 0, install.out);
-    const launcher = path.join(await installed(home, '.gemini'), 'bin', 'tc');
-
-    // 桩工具链：打印来源 + 参数
-    const stub = async (dir, tag) => {
-      await mkdir(path.join(dir, 'bin'), { recursive: true });
-      await writeFile(path.join(dir, 'bin', 'toolchain.mjs'), `console.log('${tag}:' + process.argv.slice(2).join(' '));\n`);
-    };
-    const projectT = path.join(base, 'proj', 'toolchain');
-    await mkdir(path.join(base, 'proj'), { recursive: true });
-    await stub(projectT, 'PROJECT');
-    const envT = path.join(base, 'envtc');
-    await stub(envT, 'ENV');
-
-    // 1) 安装记录（cwd 在项目外、无环境变量）→ 真实工具链
-    const recorded = await run([launcher, '--help'], { env: { HOME: home }, cwd: base });
-    assert.equal(recorded.code, 0, recorded.out);
-    assert.match(recorded.out, /自动打镜像（docker-build）/);
-
-    // 2) 项目内 toolchain/ 优先于安装记录
-    const proj = await run([launcher, 'hello', 'world'], { env: { HOME: home }, cwd: path.join(base, 'proj') });
-    assert.equal(proj.code, 0, proj.out);
-    assert.equal(proj.stdout.trim(), 'PROJECT:hello world');
-
-    // 3) 环境变量优先于项目内
-    const envWin = await run([launcher, 'x'], { env: { HOME: home, DOCKER_BUILD_TOOLCHAIN_HOME: envT }, cwd: path.join(base, 'proj') });
-    assert.equal(envWin.code, 0, envWin.out);
-    assert.equal(envWin.stdout.trim(), 'ENV:x');
-
-    // 4) 环境变量无效时回退（不报错、继续找安装记录）
-    const fallback = await run([launcher, '--help'], { env: { HOME: home, DOCKER_BUILD_TOOLCHAIN_HOME: path.join(base, 'missing') }, cwd: base });
-    assert.equal(fallback.code, 0, fallback.out);
-    assert.match(fallback.out, /自动打镜像（docker-build）/);
-
-    // 5) 完全找不到工具链：明确指引（环境变量 / 重装 / 项目内 toolchain）
-    const orphanSkill = path.join(base, 'orphan-skill');
-    await mkdir(path.join(orphanSkill, 'bin'), { recursive: true });
-    const templateText = await readFile(LAUNCHER_TEMPLATE, 'utf8');
-    const baked = templateText
-      .replaceAll('__TC_HOME__', JSON.stringify(path.join(base, 'nowhere-toolchain')))
-      .replaceAll('__SKILL_NAME__', 'docker-build')
-      .replaceAll('__ENV_HOME__', 'DOCKER_BUILD_TOOLCHAIN_HOME');
-    await writeFile(path.join(orphanSkill, 'bin', 'tc'), baked);
-    await writeFile(path.join(orphanSkill, 'toolchain.json'), JSON.stringify({ toolchain: path.join(base, 'also-nowhere') }));
-    const missing = await run([path.join(orphanSkill, 'bin', 'tc'), '--help'], { env: { HOME: home }, cwd: base });
-    assert.equal(missing.code, 1, '找不到工具链应退出 1');
-    assert.match(missing.stderr, /找不到工具链/);
-    assert.match(missing.stderr, /DOCKER_BUILD_TOOLCHAIN_HOME/);
-    assert.match(missing.stderr, /install-skill\.mjs --skill docker-build/);
-    assert.match(missing.stderr, /toolchain\/bin\/toolchain\.mjs/);
-  } finally {
-    await rm(home, { recursive: true, force: true });
-    await rm(base, { recursive: true, force: true });
-  }
+test('安装包删除后仍可从任意目录运行，只加载随附代码，忽略项目内或环境指定的旧工具链', async (t) => {
+  const home = await makeHome([]);
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const staging = path.join(home, 'temporary installer');
+  const installer = path.join(staging, 'bin', 'install-skill.mjs');
+  await mkdir(path.dirname(installer), { recursive: true });
+  await cp(INSTALLER, installer);
+  await cp(SKILL_DIR, path.join(staging, 'skills', 'docker-build'), { recursive: true });
+  const project = path.join(home, 'project');
+  const untrusted = path.join(project, 'toolchain');
+  await mkdir(path.join(untrusted, 'bin'), { recursive: true });
+  await writeFile(path.join(untrusted, 'bin', 'toolchain.mjs'), "console.log('PROJECT');\n");
+  const env = { HOME: home, DOCKER_BUILD_TOOLCHAIN_HOME: untrusted, CONTRACT_TOOLCHAIN_HOME: untrusted };
+  const install = await run([installer, '--host', 'codex'], { env });
+  assert.equal(install.code, 0, install.out);
+  await rm(staging, { recursive: true });
+  const target = await installed(home, '.codex');
+  const launcher = path.join(target, 'bin', 'tc');
+  await writeFile(path.join(target, 'toolchain.json'), JSON.stringify({ toolchain: untrusted }));
+  const version = await run([launcher, '--version'], { env, cwd: project });
+  assert.equal(version.code, 0, version.out);
+  assert.equal(version.stdout.trim(), JSON.parse(await readFile(path.join(SKILL_DIR, 'package.json'), 'utf8')).version);
+  await writeFile(path.join(project, '.env'), 'API_KEY=portability-sentinel\n');
+  const scan = await run([launcher, 'privacy', '.', '--json'], { env: { ...env, PATH: '' }, cwd: project });
+  assert.equal(scan.code, 0, scan.out);
+  assert.doesNotMatch(scan.out, /PROJECT|portability-sentinel/);
+  const result = JSON.parse(scan.stdout);
+  assert.equal(result.mode, 'privacy');
+  assert.ok(result.findings.some(({ target }) => target === '.env'));
+  const plan = await run([launcher, 'build', path.join(ROOT, 'examples', 'hello-api'), '--dry-run', '--json'],
+    { env, cwd: project });
+  assert.equal(plan.code, 0, plan.out);
+  assert.equal(JSON.parse(plan.stdout).stack, 'node');
+  await rm(path.join(target, 'bin', 'toolchain.mjs'));
+  const missing = await run([launcher, '--help'], { env, cwd: project });
+  assert.equal(missing.code, 1, missing.out);
+  assert.match(missing.stderr, /重新安装完整/);
+  assert.doesNotMatch(missing.out, /PROJECT/);
 });

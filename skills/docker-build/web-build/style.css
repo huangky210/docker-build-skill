@@ -97,3 +97,7 @@ main > *, .plan-group, .dep-panel, .plan-row, .plan-value, .log-wrap { min-width
   .upload-label input[type=file] { max-width: 100%; }
   .env-row { display: grid; }
 }
+
+.checks { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); flex-wrap: wrap; }
+.checks .hint { margin: 0; }
+#check-result { font: 13px/1.8 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 50vh; overflow-y: auto; background: var(--bg); padding: 12px; border-radius: 8px; }

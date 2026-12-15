@@ -11,10 +11,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { analyzeProject } from '../src/imagebuild/analyze.mjs';
-import { scanSource, prepareSource } from '../src/imagebuild/scan.mjs';
-import { buildPlan, validatePlan } from '../src/imagebuild/plan.mjs';
-import { renderDockerfile, detectLockfiles } from '../src/imagebuild/dockerfile.mjs';
+import { analyzeProject } from '../skills/docker-build/src/imagebuild/analyze.mjs';
+import { scanSource, prepareSource } from '../skills/docker-build/src/imagebuild/scan.mjs';
+import { buildPlan, validatePlan } from '../skills/docker-build/src/imagebuild/plan.mjs';
+import { renderDockerfile, detectLockfiles } from '../skills/docker-build/src/imagebuild/dockerfile.mjs';
 
 const TOOLCHAIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(TOOLCHAIN, 'bin', 'toolchain.mjs');
@@ -277,7 +277,7 @@ test('Go：apt 系统包时运行时改用 Debian 系；apk 时保持 alpine', a
 });
 
 test('构建上下文：合并源码 .dockerignore（不覆盖），并排除自动生成的 Dockerfile.auto', async () => {
-  const { stageContext, mergeDockerignore } = await import('../src/imagebuild/dockerfile.mjs');
+  const { stageContext, mergeDockerignore } = await import('../skills/docker-build/src/imagebuild/dockerfile.mjs');
   const root = await project({
     ...NODE_APP,
     '.dockerignore': '# 项目自己的规则\nsecret-data\n*.snap\nnode_modules\n',

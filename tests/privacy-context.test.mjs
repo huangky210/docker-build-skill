@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 import { link, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { contextPrivacy, inspectPrivacy } from '../src/imagebuild/privacy.mjs';
-import { stageContext, DEFAULT_DOCKERIGNORE } from '../src/imagebuild/dockerfile.mjs';
+import { contextPrivacy, inspectPrivacy } from '../skills/docker-build/src/imagebuild/privacy.mjs';
+import { stageContext, DEFAULT_DOCKERIGNORE } from '../skills/docker-build/src/imagebuild/dockerfile.mjs';
 
 const token = 'SYNTHETIC_PRIVATE_FILE_VALUE';
 const generated = 'FROM scratch\nCOPY . /app\n';

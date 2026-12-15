@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { inspectPhp, inspectRuby, renderPhp, renderRuby } from '../src/imagebuild/interpreted.mjs';
-import { scanSource } from '../src/imagebuild/scan.mjs';
-import { buildPlan, validatePlan } from '../src/imagebuild/plan.mjs';
-import { renderDockerfile } from '../src/imagebuild/dockerfile.mjs';
+import { inspectPhp, inspectRuby, renderPhp, renderRuby } from '../skills/docker-build/src/imagebuild/interpreted.mjs';
+import { scanSource } from '../skills/docker-build/src/imagebuild/scan.mjs';
+import { buildPlan, validatePlan } from '../skills/docker-build/src/imagebuild/plan.mjs';
+import { renderDockerfile } from '../skills/docker-build/src/imagebuild/dockerfile.mjs';
 import { rubyFrameworks } from './acceptance/ruby-frameworks.mjs';
 
 async function project(t, files) {

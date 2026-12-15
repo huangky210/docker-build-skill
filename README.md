@@ -3,9 +3,45 @@
 [![CI](https://github.com/huangky210/docker-build-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/huangky210/docker-build-skill/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-把目录或压缩包里的一个服务构建成 Docker 镜像。先查看扫描结果和候选服务，确认后再构建、启动容器、检查 HTTP 或 TCP，并按项目配置运行测试。可按需导出带 SHA-256 的镜像 tar。
+可以单独检查源码中的敏感文件、疑似密钥或依赖已知漏洞，也可以把目录或压缩包里的一个服务构建成 Docker 镜像。先查看扫描结果和候选服务，确认后再构建、启动容器、检查 HTTP 或 TCP，并按项目配置运行测试。可按需导出带 SHA-256 的镜像 tar。
 
 可直接用 CLI、本机 Web，或安装到 Gemini CLI、Codex CLI、Claude Code 和 DeepSeek Harness。查看[技能协议](skills/docker-build/SKILL.md)和[移植说明](docs/DOCKER-BUILD-SKILL.md)。
+
+## 从 GitHub 安装
+
+需要 **Node.js 18 或更高版本**。在 Codex 中可直接发送下面这句话。
+
+> 请用 $skill-installer 从 https://github.com/huangky210/docker-build-skill/tree/main/skills/docker-build 安装完整的 docker-build 技能。
+
+也可以从可信目录用 npm 附带的 npx 安装。以下命令适用于 macOS 和 Linux，`--host` 支持 `codex`、`claude`、`gemini`、`dsh`。地址带时间参数，便于更新时重新读取 main。团队需要固定版本时可把 `refs/heads/main` 换成审核过的完整提交哈希。
+
+```bash
+npx --yes --package="https://codeload.github.com/huangky210/docker-build-skill/tar.gz/refs/heads/main?t=$(date +%s)" docker-build-install --host codex
+```
+
+安装完成后重启宿主。整个运行工具随技能安装，无需保留仓库，也不需要在待扫描项目里安装 npm 包。重复执行上面的命令即可更新。末尾加 `--check` 比较版本和文件，退出码 2 表示缺失或不同。加 `--remove` 卸载工具管理的文件。详见[宿主和 Windows 示例](docs/HOSTS.md)。
+
+## 只扫描，不构建
+
+进入自己的项目目录，然后任选一项。用 Codex 时可以直接说“用 $docker-build 只检查当前项目的隐私风险，不构建镜像”或“只检查依赖安全漏洞，列出受影响的包和可用的修复版本，不构建镜像”。
+
+```bash
+TC="$HOME/.codex/skills/docker-build/bin/tc"
+node "$TC" privacy .      # 只检查敏感文件及硬编码凭据
+node "$TC" vuln .         # 只检查依赖的已知漏洞
+node "$TC" --version
+node "$TC" doctor         # 单独检查 Node.js、Docker 引擎与 Trivy 是否可用
+```
+
+| 任务 | 需要的本机环境 |
+| --- | --- |
+| `tc privacy .` 源码隐私检查 | Node.js，无需 Docker 或 Trivy |
+| `tc vuln .` 依赖漏洞检查 | Node.js、[Trivy](https://trivy.dev/docs/latest/getting-started/installation/) 与受支持的依赖清单。首次或过期需联网更新漏洞库 |
+| `tc build . --dry-run --json` 预览构建计划 | Node.js |
+| `tc build . --yes` 实际构建及验证 | Node.js、Docker CLI 与可用的 Docker 引擎 |
+| `tc scan my-image:local` 检查已有镜像 | Node.js、Docker 和 Trivy，不重建镜像 |
+
+用 `tc doctor` 检查可执行工具和 Docker 连接。两个源码扫描命令均支持 `--json`、`--scan-output ../report.json` 及 `--scan-fail-on high`。默认只报告，使用门槛时发现达到阈值或覆盖不完整均退出 3。请检查报告中的发现数量和覆盖范围。隐私规则主要查凭据，依赖扫描根据清单和锁文件比对已知漏洞，不覆盖业务逻辑。见[检查范围、排除项和退出码](skills/docker-build/references/privacy.md)。
 
 ## 支持范围
 
@@ -28,49 +64,20 @@
 
 **升级注意**　之前只用 `--json` 自动执行的脚本需要加 `--yes`。只查看计划使用 `--dry-run --json`。同时识别到多个服务时，先选 `--service`。
 
-## 前置条件
-
-- **Node ≥ 18**（本机用 Node 22 验证；工具链只用 Node 内置模块，**不需要 `npm install`**）
-- **Docker CLI**（`docker build` / `docker run` / `docker inspect` 可用）
-- 安装成 agent 技能时，需要对应宿主的配置目录存在（`~/.claude`、`~/.codex`、`~/.gemini`、`~/.agents` 任一即可；不存在的会被跳过并提示）
-
-## 从 GitHub 安装
+## 从源码安装或直接运行
 
 ```bash
 git clone https://github.com/huangky210/docker-build-skill.git
 cd docker-build-skill
+node bin/install-skill.mjs --host codex
+# 可选，安装到所有已存在的宿主
+node bin/install-skill.mjs --skill docker-build
+# 也可在仓库直接运行
+node bin/toolchain.mjs privacy examples/hello-api
+node bin/toolchain.mjs build examples/hello-api --dry-run --json
 ```
 
-### 装成 agent 技能（推荐）
-
-```bash
-node bin/install-skill.mjs                 # 装到所有已存在的宿主：dsh / claude / codex / gemini
-node bin/install-skill.mjs --host gemini   # 只装一个：dsh | claude | codex | gemini
-node bin/install-skill.mjs --remove        # 卸载
-# 兼容写法：node bin/install-skill.mjs --skill docker-build [--host ...]
-```
-
-重装和卸载校验现有安装记录，仅处理工具管理的文件。额外文件将保留，无法确认归属的同名目录会被拒绝。各宿主目录如下。
-
-```
-~/.gemini/skills/docker-build/    # Gemini CLI
-~/.codex/skills/docker-build/     # Codex CLI
-~/.claude/skills/docker-build/    # Claude Code
-~/.agents/skills/docker-build/    # DeepSeek Harness / 通用 agents
-  SKILL.md  references/{stacks,failure-playbook}.md
-  bin/tc（Node 启动器） bin/tc.cmd（Windows） toolchain.json
-```
-
-- **项目级安装**：把装好的 `docker-build/` 复制到项目的 `.claude/skills/`、`.codex/skills/`、`.gemini/skills/`（需 `/trust`）或 `.agents/skills/`。
-- **其它机器/平台**：同样 `git clone` + `node bin/install-skill.mjs`；或设置 `DOCKER_BUILD_TOOLCHAIN_HOME=<仓库目录>` 让启动器指向它；把仓库放到目标项目 `toolchain/` 下会被自动发现。
-- **平台直接从 GitHub 读取技能**：本仓库遵循 `skills/<名字>/SKILL.md` 布局（技能在 `skills/docker-build/`）。若你的平台支持填 `owner/repo` 或 git URL 安装 skill，可直接填 `huangky210/docker-build-skill`；这种方式没有 `bin/tc` 时，agent 会用 `node <仓库>/bin/toolchain.mjs`（SKILL 运行器一节已写明回退），或再跑一次 `node bin/install-skill.mjs` 生成启动器。
-
-### 装完验证
-
-```bash
-~/.gemini/skills/docker-build/bin/tc --help
-~/.gemini/skills/docker-build/bin/tc build examples/hello-api --dry-run --json
-```
+指定单个宿主时可创建用户技能目录。升级和卸载只处理已知安装中的受管文件，额外文件保留。旧版的外部仓库路径和项目内工具链自动查找已停用。直接下载时请保留完整的 [skills/docker-build](skills/docker-build) 目录。
 
 ## 使用方式
 
@@ -142,9 +149,9 @@ node bin/toolchain.mjs scan svc:1.0 --scan-scanners secret --scan-fail-on unknow
 node bin/toolchain.mjs build-serve --port 4830          # 不装技能也能起
 ```
 
-在本机打开返回的地址，填写源码目录或上传压缩包（上限 512 MiB），选择要构建的服务。展开折叠的前端依赖和后端依赖面板即可核对清单。补填缺失字段后按钮会重新校验，换源码需要重新扫描和确认。可填写运行时 env 文件路径。
+在本机打开返回的地址，填写源码目录或上传压缩包（上限 512 MiB），可选“仅扫描隐私”“仅扫描依赖漏洞”，或点击“预览构建计划”选择要构建的服务。展开折叠的前端依赖和后端依赖面板即可核对清单。补填缺失字段后按钮会重新校验，换源码需要重新扫描和确认。可填写运行时 env 文件路径。
 
-同一时刻只接受一个构建，构建或清理中返回 HTTP 409。失败时可保持参数重试、单独无缓存重试、修改健康检查或补充环境文件。取消后等待清理完成。上传包在失败后可供重试，结束、成功或取消后释放。页面监听 `127.0.0.1`，请勿公开暴露该服务。
+同一时刻只接受一个构建，构建或清理中返回 HTTP 409。失败时可保持参数重试、单独无缓存重试、修改健康检查或补充环境文件。取消后等待清理完成。独立扫描后上传包可供再次检查，替换文件、关闭服务或超时后清理。构建上传包在失败后可供重试，结束、成功或取消后释放。页面监听 `127.0.0.1`，请勿公开暴露该服务。
 
 ### 示例
 
@@ -192,16 +199,16 @@ node scripts/audit-skill.mjs
 - 全量验收包含 34 个场景，含核心 10 例、扩展 6 例、变体 4 例、框架 4 例、外部依赖和多模块 6 例及隐私检查 4 例。`--extended` 用没有 Dockerfile 的样例验证五种新增模板。Java 分别走纯 `javac` 和 Maven，其余四例为 Ruby、PHP、Rust 和 .NET。
 - `npm run test:images:frameworks` 从源码构建 Gradle、Spring Boot Web、Rails API 和 Rack 服务。四个项目都没有 Dockerfile，安装、编译和启动命令由模板推断。验收要求 Java 运行 JUnit，Ruby 执行路由或控制器断言。
 - `npm run test:images:integrations` 验证 PostgreSQL、MySQL、私有 npm、私有 PyPI、Maven 多模块和 npm workspaces。六个样例均无 Dockerfile，使用临时服务和一次性凭据。
-- `node tests/acceptance/run.mjs --privacy` 验证镜像层、运行时日志和两种模拟扫描结果。CI 的 `scan-real` 另用校验过的 Trivy 0.77.0 对合成镜像实测密钥命中与放行，不归档原始扫描文件。
+- `node tests/acceptance/run.mjs --privacy` 验证镜像层、运行时日志和两种模拟扫描结果。CI 的 `scan-real` 另用校验过的 Trivy 0.77.0 对合成镜像实测密钥命中与放行，并在 PATH 中移除 Docker 后使用真实漏洞库检查合成依赖。不会归档原始扫描文件。
 - GitHub Actions 在 Ubuntu 上运行回归和审计。推送到 `main`、`ci/verify-docker-*` 或手动触发时，在原生 `linux/amd64` 和 `linux/arm64` 上分别执行全量验收。PR 在两个架构运行核心 10 例。结果见运行摘要、Annotations 及 `docker-acceptance-amd64`、`docker-acceptance-arm64` 归档。Ubuntu、macOS、Windows 另跑安装和可移植性测试。
 
 ## 仓库结构
 
 ```
-skills/docker-build/     SKILL.md + references（技能源；安装器从这里复制，四宿主逐字节一致）
-bin/                     toolchain.mjs（CLI）、install-skill.mjs（安装器）、tc-launcher.mjs（共享启动器模板）
-src/imagebuild/          扫描 → 计划 → Dockerfile → 构建/冒烟/测试 → Web 服务（零外部依赖）
-web-build/               Web 单页界面（index.html / app.js / style.css）
+skills/docker-build/     完整独立技能包，含 SKILL.md、references、package.json 和 bin/tc
+  src/imagebuild/        独立扫描、构建规划、镜像构建、测试和本地 Web 服务
+  web-build/             Web 单页界面
+bin/                     toolchain.mjs（仓库 CLI 入口）、install-skill.mjs（安装管理）
 docs/                    DOCKER-BUILD-SKILL.md（安装/交互/故障/移植/边界）、HOSTS.md、截图
 examples/hello-api/      最小示例
 tests/                   imagebuild 全家桶 + build-web + skill-packaging + skill-portability

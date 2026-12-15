@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { scanSource } from '../src/imagebuild/scan.mjs';
-import { buildPlan, validatePlan } from '../src/imagebuild/plan.mjs';
-import { renderDockerfile } from '../src/imagebuild/dockerfile.mjs';
+import { scanSource } from '../skills/docker-build/src/imagebuild/scan.mjs';
+import { buildPlan, validatePlan } from '../skills/docker-build/src/imagebuild/plan.mjs';
+import { renderDockerfile } from '../skills/docker-build/src/imagebuild/dockerfile.mjs';
 
 const scripts = {
   start: 'node dev.js', serve: 'node server.js', build: 'node bundle.js',

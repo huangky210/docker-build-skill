@@ -13,6 +13,7 @@ import { prepareSource, scanSource } from './scan.mjs';
 import { buildPlan, validatePlan, PLATFORMS, FIELDS } from './plan.mjs';
 import { applyPrivacy } from './preflight.mjs';
 import { redactSecrets, redactPayload } from '../redaction.mjs';
+import { inspectSource, renderInspection } from './source-scan.mjs';
 import { validateScanOptions } from './image-scan.mjs';
 import { buildInputs, runtimeNetwork, runtimeRedactor } from './inputs.mjs';
 import { buildImage, abortBuild } from './build.mjs';
@@ -341,6 +342,30 @@ export function createBuildServer({ build = buildImage, abort = abortBuild } = {
       }
 
       // 扫描只读，服务切换时丢弃上一份计划的人工覆盖。
+      // No build, no client-controlled output path, no image or project scripts.
+      if (req.method === 'POST' && url.pathname === '/api/inspect') {
+        const body = await readBody(req);
+        if (!body || !['privacy', 'vuln'].includes(body.mode) || typeof body.path !== 'string' || !body.path.trim() ||
+            Object.keys(body).some(key => !['mode', 'path'].includes(key))) {
+          return json(res, 400, { error: '请提供源码路径和扫描类型 privacy 或 vuln' });
+        }
+        if (owner.inspection) return json(res, 409, { error: '已有扫描正在运行' });
+        const controller = new AbortController();
+        owner.inspection = controller;
+        const cancel = () => controller.abort();
+        res.once('close', cancel);
+        try {
+          const report = await inspectSource(body.mode, body.path, { signal: controller.signal });
+          if (!res.destroyed) return json(res, 200, { ...report, detail: renderInspection(report) });
+        } catch (error) {
+          if (!res.destroyed) return json(res, 400, { error: error.code ? '无法读取或扫描指定路径' : error.message });
+        } finally {
+          res.off('close', cancel);
+          delete owner.inspection;
+        }
+        return;
+      }
+
       if (req.method === 'POST' && url.pathname === '/api/plan') {
         const body = await readBody(req);
         const { path: sourcePath, service, module, overrides } = sourceOptions(body);
@@ -463,6 +488,7 @@ export function createBuildServer({ build = buildImage, abort = abortBuild } = {
     if (shutdown) return shutdown;
     shutdown = (async () => {
       owner.closing = true;
+      owner.inspection?.abort();
       const closed = new Promise((resolve) => server.close(resolve));
       if (activeJob?.owner === owner) await cancelJob(activeJob, abort);
       server.closeIdleConnections?.();

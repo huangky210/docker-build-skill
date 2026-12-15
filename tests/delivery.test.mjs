@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { finishDelivery } from '../src/imagebuild/cli.mjs';
+import { finishDelivery } from '../skills/docker-build/src/imagebuild/cli.mjs';
 
 async function fixture(t) {
   const dir = await mkdtemp(path.join(tmpdir(), 'tc-delivery-'));

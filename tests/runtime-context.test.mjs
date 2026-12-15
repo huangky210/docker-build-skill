@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { link, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
-import { stageContext } from '../src/imagebuild/dockerfile.mjs';
+import { stageContext } from '../skills/docker-build/src/imagebuild/dockerfile.mjs';
 
 const generated = 'FROM scratch\nCOPY . /app\n';
 const existing = 'FROM scratch\nCOPY . /site\n';

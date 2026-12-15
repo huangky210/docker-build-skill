@@ -537,7 +537,7 @@ function suggestedTag(inspected) {
  * 如果是压缩包，先解出来。
  * @returns {{dir: string, cleanup: () => Promise<void>, archive: string|null}}
  */
-export async function prepareSource(input, { signal } = {}) {
+export async function prepareSource(input, { signal, keepArchiveRoot = false } = {}) {
   const abs = path.resolve(input);
   if (!(await exists(abs))) throw new Error(`路径不存在：${input}`);
   const info = await stat(abs);
@@ -562,7 +562,7 @@ export async function prepareSource(input, { signal } = {}) {
   }
   // 压缩包里如果只有一层目录，就进那层
   const entries = (await readdir(dir, { withFileTypes: true })).filter((entry) => !entry.name.startsWith('.'));
-  if (entries.length === 1 && entries[0].isDirectory()) {
+  if (!keepArchiveRoot && entries.length === 1 && entries[0].isDirectory()) {
     return { dir: path.join(dir, entries[0].name), cleanup: async () => { await rm(dir, { recursive: true, force: true }); }, archive: abs };
   }
   return { dir, cleanup: async () => { await rm(dir, { recursive: true, force: true }); }, archive: abs };

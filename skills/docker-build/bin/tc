@@ -1,0 +1,11 @@
+#!/usr/bin/env node
+// docker-build 只加载同一份安装包内的 CLI，不信任调用者项目里的 toolchain/ 或旧安装记录。
+if (Number(process.versions.node.split('.')[0]) < 18) {
+  console.error('docker-build 需要 Node.js 18 或更高版本。');
+  process.exitCode = 1;
+} else {
+  import('./toolchain.mjs').catch(() => {
+    console.error('docker-build 工具链加载失败，请重新安装完整的 skills/docker-build 目录。');
+    process.exitCode = 1;
+  });
+}

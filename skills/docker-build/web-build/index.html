@@ -9,7 +9,7 @@
   <body>
     <header class="topbar">
       <h1>自动打镜像</h1>
-      <span class="sub" id="subtitle">给一个代码目录或压缩包 → 扫描 → 确认 → 构建并验证</span>
+      <span class="sub" id="subtitle">选择源码，单独检查风险或预览构建计划</span>
     </header>
 
     <main>
@@ -18,13 +18,19 @@
         <h2><span class="num">1</span> 源码</h2>
         <div class="row">
           <input id="source" aria-label="源码路径" placeholder="代码目录或压缩包路径，例如 /tmp/my-service 或 ./app.tar.gz" />
-          <button id="scan" class="primary">扫描</button>
+          <button id="scan" class="primary">预览构建计划</button>
         </div>
         <div class="row upload-row">
           <label class="upload-label">或上传压缩包（zip / tar / tar.gz / tgz / tar.bz2 / tar.xz）：
             <input type="file" id="upload" accept=".zip,.tar,.gz,.tgz,.bz2,.xz" />
           </label>
           <span class="hint" id="upload-hint"></span>
+        </div>
+        <div class="row checks">
+          <button id="check-privacy">仅扫描隐私</button>
+          <button id="check-vuln">仅扫描依赖漏洞</button>
+          <button class="danger hidden" id="stop-check">停止扫描</button>
+          <span class="hint">两项都无需 Docker。依赖漏洞扫描需要 Trivy。</span>
         </div>
         <div class="row hidden" id="service-row">
           <label for="service">构建服务</label>
@@ -34,7 +40,8 @@
           <label for="module">运行模块</label>
           <select id="module"></select>
         </div>
-        <p class="hint" id="scan-hint" role="status">只读扫描，不会构建。</p>
+        <p class="hint" id="scan-hint" role="status">输入本机路径或上传压缩包，然后选择操作。</p>
+        <pre class="hidden" id="check-result" tabindex="0" aria-label="独立扫描结果"></pre>
       </section>
 
       <!-- 第二步：确认/补充 -->

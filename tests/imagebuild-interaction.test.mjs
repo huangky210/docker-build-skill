@@ -7,10 +7,10 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { scanSource } from '../src/imagebuild/scan.mjs';
-import { buildPlan } from '../src/imagebuild/plan.mjs';
-import { cmdBuild } from '../src/imagebuild/cli.mjs';
-import { startBuildServer, _internals } from '../src/imagebuild/web.mjs';
+import { scanSource } from '../skills/docker-build/src/imagebuild/scan.mjs';
+import { buildPlan } from '../skills/docker-build/src/imagebuild/plan.mjs';
+import { cmdBuild } from '../skills/docker-build/src/imagebuild/cli.mjs';
+import { startBuildServer, _internals } from '../skills/docker-build/src/imagebuild/web.mjs';
 
 const TOOLCHAIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(TOOLCHAIN, 'bin', 'toolchain.mjs');
@@ -239,8 +239,8 @@ test('Web 上传：multipart 上传压缩包 → 扫描 → 构建（浏览器�
 
 test('Web 页面具备上传与关键字段编辑入口（静态检查）', async () => {
   const { readFile } = await import('node:fs/promises');
-  const html = await readFile(path.join(TOOLCHAIN, 'web-build', 'index.html'), 'utf8');
-  const app = await readFile(path.join(TOOLCHAIN, 'web-build', 'app.js'), 'utf8');
+  const html = await readFile(path.join(TOOLCHAIN, 'skills', 'docker-build', 'web-build', 'index.html'), 'utf8');
+  const app = await readFile(path.join(TOOLCHAIN, 'skills', 'docker-build', 'web-build', 'app.js'), 'utf8');
   assert.match(html, /id="upload"/, '页面缺上传控件');
   assert.match(html, /accept="\.zip,\.tar,\.gz,\.tgz,\.bz2,\.xz"/);
   assert.match(app, /\/api\/upload/, '页面没接上传接口');

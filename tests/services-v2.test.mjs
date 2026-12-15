@@ -4,9 +4,9 @@ import test from 'node:test';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { scanSource } from '../src/imagebuild/scan.mjs';
-import { buildPlan, renderPlan, validatePlan } from '../src/imagebuild/plan.mjs';
-import { renderDockerfile } from '../src/imagebuild/dockerfile.mjs';
+import { scanSource } from '../skills/docker-build/src/imagebuild/scan.mjs';
+import { buildPlan, renderPlan, validatePlan } from '../skills/docker-build/src/imagebuild/plan.mjs';
+import { renderDockerfile } from '../skills/docker-build/src/imagebuild/dockerfile.mjs';
 
 async function project(t, files) {
   const dir = await mkdtemp(path.join(tmpdir(), 'build-services-'));

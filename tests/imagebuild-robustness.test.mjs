@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { abortBuild, activeResources } from '../src/imagebuild/build.mjs';
+import { abortBuild, activeResources } from '../skills/docker-build/src/imagebuild/build.mjs';
 
 const TOOLCHAIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(TOOLCHAIN, 'bin', 'toolchain.mjs');

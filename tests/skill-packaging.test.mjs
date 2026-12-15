@@ -42,14 +42,14 @@ test('SKILL.md：frontmatter 完整、references 链接有效、协议关键词�
   // 协议与最近能力关键词
   for (const word of ['--dry-run', '--json', '--yes', 'confirm', 'missing', 'healthCandidates', 'overridable', '退出码', '130', '中断', '清理',
     '--skip-smoke', '--no-cache', '--runtime-env-file', '--set', '--rm', '--save', '所有字段', '多语言', '前端依赖', '后端依赖', '折叠',
-    '上传', '候选', 'NEED_INPUT', 'DOCKER_BUILD_TOOLCHAIN_HOME']) {
+    '上传', '候选', 'NEED_INPUT', 'tc privacy', 'tc vuln', 'tc doctor']) {
     assert.ok(text.includes(word), `SKILL 缺关键词：${word}`);
   }
   // 反向路由
   assert.match(text, /什么时候不要用这个技能/);
 });
 
-test('审计装到四宿主后 44/44 通过，能识别已安装副本的改动并返回 JSON', async () => {
+test('审计装到四宿主后 46/46 通过，能识别已安装副本的改动并返回 JSON', async () => {
   const home = await makeHome();
   try {
     const install = await run([INSTALLER, '--skill', 'docker-build'], { env: { HOME: home } });
@@ -59,12 +59,12 @@ test('审计装到四宿主后 44/44 通过，能识别已安装副本的改动�
     }
     const audit = await run([AUDIT], { env: { HOME: home } });
     assert.equal(audit.code, 0, audit.out);
-    assert.match(audit.out, /通过 44\/44，缺口 0 项/);
+    assert.match(audit.out, /通过 46\/46，缺口 0 项/);
 
     const json = JSON.parse((await run([AUDIT, '--json'], { env: { HOME: home } })).stdout);
     assert.equal(json.gaps.length, 0);
-    assert.equal(json.passed, 44);
-    assert.equal(new Set(json.items.map(({ id }) => id)).size, 44);
+    assert.equal(json.passed, 46);
+    assert.equal(new Set(json.items.map(({ id }) => id)).size, 46);
     assert.deepEqual(json.items.filter(({ group }) => group === '隐私与镜像扫描').map(({ id }) => id), ['V1', 'V2', 'V3']);
 
     // 审计有牙齿：某宿主装的内容被改 → I1 失败并退出 1
@@ -76,6 +76,8 @@ test('审计装到四宿主后 44/44 通过，能识别已安装副本的改动�
     assert.match(bad.out, /I1/);
     await writeFile(target, original);
     assert.equal((await run([AUDIT], { env: { HOME: home } })).code, 0);
+    await writeFile(path.join(home, '.codex/skills/docker-build/src/doctor.mjs'), '// changed');
+    assert.match((await run([AUDIT], { env: { HOME: home } })).out, /codex:src[\\/]doctor.mjs/);
   } finally {
     await rm(home, { recursive: true, force: true });
   }
@@ -86,7 +88,7 @@ test('审计能识别隐私说明缺失、导出权限放宽和扫描路径断�
   t.after(() => rm(home, { recursive: true, force: true }));
   const cwd = path.join(home, 'toolchain');
   await mkdir(cwd);
-  for (const name of ['scripts/audit-skill.mjs', 'skills/docker-build', 'bin', 'docs', 'web-build', 'src', 'README.md', 'LICENSE',
+  for (const name of ['scripts/audit-skill.mjs', 'skills/docker-build', 'bin', 'docs', 'package.json', 'README.md', 'LICENSE',
     'tests/skill-packaging.test.mjs', 'tests/acceptance/README.md']) {
     await cp(path.join(ROOT, name), path.join(cwd, name), { recursive: true });
   }
@@ -98,8 +100,8 @@ test('审计能识别隐私说明缺失、导出权限放宽和扫描路径断�
   assert.deepEqual(checks(await audit()), []);
   for (const [name, pattern, replacement] of [
     ['skills/docker-build/references/privacy.md', /--privacy-strict/g, 'removed'],
-    ['src/imagebuild/cli.mjs', /0o600/g, '0o644'],
-    ['bin/toolchain.mjs', /await cmdScan\(/g, 'await disabled('],
+    ['skills/docker-build/src/imagebuild/cli.mjs', /0o600/g, '0o644'],
+    ['skills/docker-build/bin/toolchain.mjs', /await cmdScan\(/g, 'await disabled('],
   ]) {
     const file = path.join(cwd, name);
     await writeFile(file, (await readFile(file, 'utf8')).replace(pattern, replacement));
@@ -128,7 +130,7 @@ test('README / package / 文档：GitHub 安装入口、必需说明、本地链
   assert.match(readme, /github\.com\/huangky210\/docker-build-skill/);
   assert.match(readme, /install-skill\.mjs --skill docker-build/);
   assert.match(readme, /git clone https:\/\/github\.com\/huangky210\/docker-build-skill\.git/);
-  for (const word of ['--set', '多语言', '候选', '前端依赖', '后端依赖', '折叠', 'build-serve', 'DOCKER_BUILD_TOOLCHAIN_HOME']) {
+  for (const word of ['--set', '多语言', '候选', '前端依赖', '后端依赖', '折叠', 'build-serve', 'tc privacy', 'tc vuln', 'tc doctor']) {
     assert.ok(readme.includes(word), `README 缺：${word}`);
   }
   const pkg = JSON.parse((await readFile(path.join(ROOT, 'package.json'), 'utf8')).replace(/\r\n/g, '\n'));
@@ -169,7 +171,7 @@ test('README / package / 文档：GitHub 安装入口、必需说明、本地链
 });
 
 test('示例项目可被扫描（hello-api 契约）', async () => {
-  const { scanSource } = await import('../src/imagebuild/scan.mjs');
+  const { scanSource } = await import('../skills/docker-build/src/imagebuild/scan.mjs');
   const scan = await scanSource(path.join(ROOT, 'examples', 'hello-api'));
   assert.equal(scan.stack, 'node');
   assert.equal(scan.stackLabel, 'Node.js');

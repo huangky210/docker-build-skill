@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process';
 import { chmod, lstat, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { inspectDependencies, DependencyError } from './source-vuln.mjs';
 import { redactSecrets } from '../redaction.mjs';
 
 const levels = ['UNKNOWN', 'LOW', 'MEDIUM', 'HIGH', 'CRITICAL'];
@@ -91,14 +92,20 @@ async function trivy(imageId, scanners, cwd, signal) {
     '--format', ...(scanners ? ['json', '--scanners', scanners.join(','), '--list-all-pkgs=false'] : ['cyclonedx']),
     imageId,
   ];
+  return executeTrivy(args, { cwd, signal, env: scannerEnv(cwd) });
+}
+
+async function executeTrivy(args, { cwd, signal, env, executable = 'trivy' }) {
   signal?.throwIfAborted();
   const stdout = await new Promise((resolve, reject) => {
-    const child = execFile('trivy', args, {
-      cwd, env: scannerEnv(cwd), maxBuffer, timeout: 660_000, killSignal: 'SIGKILL', windowsHide: true,
+    const child = execFile(executable, args, {
+      cwd, env, maxBuffer, timeout: 660_000, killSignal: 'SIGKILL', windowsHide: true,
     }, (error, output) => {
       signal?.removeEventListener('abort', cancel);
       if (!error) return resolve(output);
-      let message = 'Trivy 扫描失败，请检查版本、Docker 连接和数据库可用性';
+      let message = args[0] === 'fs'
+        ? 'Trivy 依赖扫描失败，请检查版本、清单格式和漏洞数据库可用性'
+        : 'Trivy 扫描失败，请检查版本、Docker 连接和数据库可用性';
       if (error.code === 'ENOENT') message = '未找到 Trivy，请先安装可信版本并加入 PATH';
       else if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') message = 'Trivy 输出超过 64 MiB，无法完成扫描';
       else if (error.killed) message = 'Trivy 扫描超时或被中断';
@@ -110,6 +117,17 @@ async function trivy(imageId, scanners, cwd, signal) {
   signal?.throwIfAborted();
   try { return JSON.parse(stdout); }
   catch { throw new ScanError('Trivy 未返回有效的 JSON，无法确认扫描结果'); }
+}
+
+export async function inspectSourceVulnerabilities(root, { signal } = {}) {
+  signal?.throwIfAborted();
+  try {
+    return await inspectDependencies(root, signal, executeTrivy);
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof ScanError || error instanceof DependencyError) throw error;
+    throw new ScanError('无法读取依赖清单或创建临时扫描目录，请检查权限与磁盘空间');
+  }
 }
 
 function text(value, match) {
@@ -159,7 +177,7 @@ export function summarizeScan(raw, imageId, { scanners, failOn }) {
 }
 
 // Publish each complete file atomically with owner-only POSIX permissions.
-async function publish(file, value, signal) {
+export async function publish(file, value, signal) {
   const dir = await mkdtemp(path.join(path.dirname(file), '.tc-scan-'));
   try {
     const staged = path.join(dir, 'scan.json');

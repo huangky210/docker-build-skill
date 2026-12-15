@@ -7,9 +7,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { scanSource, prepareSource } from '../src/imagebuild/scan.mjs';
-import { buildPlan, validatePlan, renderPlan, FIELDS } from '../src/imagebuild/plan.mjs';
-import { renderDockerfile, DEFAULT_DOCKERIGNORE, detectLockfiles } from '../src/imagebuild/dockerfile.mjs';
+import { scanSource, prepareSource } from '../skills/docker-build/src/imagebuild/scan.mjs';
+import { buildPlan, validatePlan, renderPlan, FIELDS } from '../skills/docker-build/src/imagebuild/plan.mjs';
+import { renderDockerfile, DEFAULT_DOCKERIGNORE, detectLockfiles } from '../skills/docker-build/src/imagebuild/dockerfile.mjs';
 
 const TOOLCHAIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(TOOLCHAIN, 'bin', 'toolchain.mjs');
@@ -273,7 +273,7 @@ test('--dry-run --json：stdout 是纯 JSON，供 agent 解析', async () => {
 });
 
 test('中断：abortBuild 幂等，且能清理登记的资源', async () => {
-  const { abortBuild, activeResources } = await import('../src/imagebuild/build.mjs');
+  const { abortBuild, activeResources } = await import('../skills/docker-build/src/imagebuild/build.mjs');
   // 没有活跃资源时调用不应该抛
   await abortBuild();
   await abortBuild();

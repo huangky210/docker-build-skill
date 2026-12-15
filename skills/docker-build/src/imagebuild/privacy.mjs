@@ -70,7 +70,7 @@ function ignoreRules(text) {
   };
 }
 
-function classify(relative, own) {
+export function classify(relative, own) {
   // Check every component, including a credential directory with an
   // unremarkable child name. The original env/registry exclusions always win.
   const parts = relative.toLowerCase().split('/');

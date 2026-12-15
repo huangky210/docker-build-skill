@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { analyzeProject } from '../src/imagebuild/analyze.mjs';
-import { detectLockfiles, renderDockerfile, stageContext } from '../src/imagebuild/dockerfile.mjs';
-import { buildPlan } from '../src/imagebuild/plan.mjs';
-import { pythonInstallCommand } from '../src/imagebuild/python.mjs';
-import { scanSource } from '../src/imagebuild/scan.mjs';
+import { analyzeProject } from '../skills/docker-build/src/imagebuild/analyze.mjs';
+import { detectLockfiles, renderDockerfile, stageContext } from '../skills/docker-build/src/imagebuild/dockerfile.mjs';
+import { buildPlan } from '../skills/docker-build/src/imagebuild/plan.mjs';
+import { pythonInstallCommand } from '../skills/docker-build/src/imagebuild/python.mjs';
+import { scanSource } from '../skills/docker-build/src/imagebuild/scan.mjs';
 
 async function project(t, files) {
   const root = await mkdtemp(path.join(tmpdir(), 'tc-templates-'));

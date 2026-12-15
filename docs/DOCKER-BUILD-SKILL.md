@@ -7,68 +7,31 @@
 | 交付物 | 位置 | 作用 |
 | --- | --- | --- |
 | 技能目录 | `skills/docker-build/` | `SKILL.md`（交互协议与路由）+ `references/stacks.md`（各栈 Dockerfile 规则）+ `references/failure-playbook.md`（失败排查）；也是各宿主安装的源 |
-| 跨平台启动器模板 | `bin/tc-launcher.mjs` | 安装后生成 `<技能目录>/bin/tc`（Node，macOS/Linux）与 `bin/tc.cmd`（Windows） |
+| 跨平台启动器 | `skills/docker-build/bin/tc` | 随技能分发 `<技能目录>/bin/tc`（Node，macOS/Linux）与 `bin/tc.cmd`（Windows） |
 | 安装器 | `bin/install-skill.mjs` | 把技能装到 `~/.claude/skills`、`~/.codex/skills`、`~/.gemini/skills`、`~/.agents/skills`；支持 `--host`、`--remove`（`--skill docker-build` 兼容写法） |
-| CLI | `bin/toolchain.mjs` → `src/imagebuild/cli.mjs` | `tc build`（交互式/非交互式）、`tc build-serve`（Web） |
-| 构建隐私与按需扫描 | `src/redaction.mjs`、`src/imagebuild/{privacy,preflight,image-scan,scan-cli}.mjs` | [隐私隔离、分享检查及 Trivy 参数](../skills/docker-build/references/privacy.md) |
-| 扫描/规划/构建 | `src/imagebuild/{analyze,scan,plan,dockerfile,build,cli,web}.mjs` | 项目盘点 → 计划 → Dockerfile → 构建 → 冒烟 → 测试 |
-| 技术栈模板 | `src/imagebuild/{templates,java,compiled,interpreted,python,dockerfile}.mjs` | 识别入口、选择工具链、生成构建步骤与运行命令 |
+| CLI | `bin/toolchain.mjs` → `skills/docker-build/src/imagebuild/cli.mjs` | `tc build`（交互式/非交互式）、`tc build-serve`（Web） |
+| 构建隐私与按需扫描 | `skills/docker-build/src/redaction.mjs`、`skills/docker-build/src/imagebuild/{privacy,preflight,image-scan,scan-cli}.mjs` | [隐私隔离、分享检查及 Trivy 参数](../skills/docker-build/references/privacy.md) |
+| 扫描/规划/构建 | `skills/docker-build/src/imagebuild/{analyze,scan,plan,dockerfile,build,cli,web}.mjs` | 项目盘点 → 计划 → Dockerfile → 构建 → 冒烟 → 测试 |
+| 技术栈模板 | `skills/docker-build/src/imagebuild/{templates,java,compiled,interpreted,python,dockerfile}.mjs` | 识别入口、选择工具链、生成构建步骤与运行命令 |
 | 审计与测试 | `scripts/audit-skill.mjs`、`tests/imagebuild*.test.mjs`、`tests/build-web.test.mjs`、`tests/skill-packaging.test.mjs`、`tests/skill-portability.test.mjs` | 交付前自检 |
 | 示例 | `examples/hello-api` | 最小 Node 示例，用于验证扫描/构建 |
 | 宿主适配说明 | [HOSTS.md](HOSTS.md) | 四个宿主的目录、差异、验证步骤 |
 
 ## 2. 前置条件
 
-- **Node ≥ 18**（本机验证用 Node 22；启动器与工具链只用 Node 内置模块）
-- **Docker CLI**（能执行 `docker build` / `docker run` / `docker inspect`）
-- 技能安装时需要有对应宿主的用户目录（`~/.claude`、`~/.codex`、`~/.gemini`、`~/.agents` 任一存在即可；安装器会跳过不存在的宿主并提示）
+Node.js ≥ 18。独立隐私扫描只需 Node.js，漏洞扫描另需 Trivy。构建镜像需要 Docker。用 `tc doctor` 分别检查工具可用性。
 
 ## 3. 安装
 
-本仓库地址：<https://github.com/huangky210/docker-build-skill>（GitHub 连接安装：clone 后跑安装器即可；其它机器/平台同样流程）。
+按 [GitHub 安装说明](../README.md) 直接安装完整子目录或用 npx 安装。也可在独立仓库中运行以下命令。安装管理及迁移见[宿主文档](HOSTS.md)。
 
-```bash
-git clone https://github.com/huangky210/docker-build-skill.git
-cd docker-build-skill
-
-# 装到所有已存在的宿主（dsh / claude / codex / gemini）
-node bin/install-skill.mjs
-
-# 只装某一个宿主：dsh | claude | codex | gemini
-node bin/install-skill.mjs --host gemini
+```sh
 node bin/install-skill.mjs --host codex
-node bin/install-skill.mjs --host claude
-
-# 卸载
-node bin/install-skill.mjs --remove
+node bin/install-skill.mjs --host codex --check
+node "$HOME/.codex/skills/docker-build/bin/tc" --version
 ```
 
-> `--skill docker-build` 可写可不写（仓库只有这一个技能，默认就是它）。
-> 不装技能也能用 CLI：`node bin/toolchain.mjs build <目录> --dry-run`；把本仓库放到目标项目的 `toolchain/` 下时启动器会自动发现。
-
-安装后每个宿主目录内容一致（逐字节）：
-
-```
-~/.gemini/skills/docker-build/          # Gemini CLI
-~/.codex/skills/docker-build/           # Codex CLI
-~/.claude/skills/docker-build/          # Claude Code
-~/.agents/skills/docker-build/          # DeepSeek Harness / 通用 agents
-  SKILL.md
-  references/{stacks.md, failure-playbook.md}
-  bin/tc        # Node 启动器（可执行）
-  bin/tc.cmd    # Windows 启动垫片
-  toolchain.json
-```
-
-### 工具链位置（搬迁/换机器）
-
-启动器按顺序找 `bin/toolchain.mjs`：
-
-1. 环境变量 `DOCKER_BUILD_TOOLCHAIN_HOME`（指向本仓库 clone 到的目录）；
-2. 当前目录向上发现的 `<项目>/toolchain/bin/toolchain.mjs`（把本仓库放在目标项目 `toolchain/` 下时自动优先）；
-3. 安装时记录的 `toolchain.json`（= 安装时本仓库的位置）。
-
-换机器/移动仓库后：设置 `DOCKER_BUILD_TOOLCHAIN_HOME`，或在新位置重新跑一次 `install-skill.mjs`。启动器不依赖 `/bin/sh`，Windows 用 `<技能目录>\bin\tc.cmd`。
+运行代码随 `skills/docker-build` 分发。无需保留原始仓库，不从待检查项目加载工具链。对可信源码可直接运行 `tc privacy .` 或 `tc vuln .`，这两条命令都不构建镜像。Web 的源码区也有对应操作。详见[检查范围](../skills/docker-build/references/privacy.md)。
 
 ## 4. 交互使用
 
@@ -116,8 +79,8 @@ tc build ./repo --service api --platform linux/arm64 --health /health \
 | 5. 元数据 | 忽略未知字段；`allowed-tools` 不生效 | 忽略未知字段；`allowed-tools` 不生效 | 生效 `allowed-tools: Read Bash Glob Grep Write Edit` |
 | 6. 验证安装 | `~/.gemini/skills/docker-build/bin/tc build <目录> --dry-run --json` | 同理用 `~/.codex/...` | 同理用 `~/.claude/...` |
 | 7. 运行器 | `<技能目录>/bin/tc`（Windows `bin\tc.cmd`）；或把 `bin/` 加进 PATH 后 `tc` | 同左 | 同左 |
-| 8. 工具链 | 默认用安装时记录的仓库路径；可用 `DOCKER_BUILD_TOOLCHAIN_HOME` 覆盖；项目内有 `toolchain/` 自动发现 | 同左 | 同左 |
-| 9. 前置 | Node ≥ 18 + Docker CLI | 同左 | 同左 |
+| 8. 工具链 | 使用技能目录内随附的工具 | 同左 | 同左 |
+| 9. 前置 | Node ≥ 18，构建另需 Docker | 同左 | 同左 |
 
 要点：
 
@@ -149,7 +112,7 @@ tc build ./repo --service api --platform linux/arm64 --health /health \
 
 运行 `npm test` 检查回归，运行 `npm run test:images:all` 执行[真实镜像验收](../tests/acceptance/README.md)。离线或 Docker 不可用时，不能用扫描通过代替实际镜像验收。隔离安装审计只核对目录、启动器和协议，不代表已在四款客户端中逐一触发。
 
-全量计划包含 34 个场景。四例隐私验收包括逐层排查合成凭据、失败日志脱敏、模拟扫描通过和阻断。CI 另用固定版本 Trivy 检查合成密钥和 SBOM。六例集成验收覆盖独立 PostgreSQL 和 MySQL、带认证的 npm 和 PyPI、Maven 聚合模块及 npm workspaces。核心 10 例覆盖基础模板、多服务、自有 Dockerfile 与预期测试失败，4 个变体验证 pnpm、Yarn、Flask 和混合依赖。扩展 6 例使用无 Dockerfile 的代码，分别验证纯 javac、Maven、Ruby、PHP、Rust 和 .NET。另有 4 例框架服务覆盖 Gradle、Spring Boot Web、Rails API 和 Rack。可从仓库根目录单独执行扩展组或框架组。
+全量计划包含 34 个场景。四例隐私验收包括逐层排查合成凭据、失败日志脱敏、模拟扫描通过和阻断。CI 另用固定版本 Trivy 检查合成密钥、SBOM 和独立源码依赖漏洞。六例集成验收覆盖独立 PostgreSQL 和 MySQL、带认证的 npm 和 PyPI、Maven 聚合模块及 npm workspaces。核心 10 例覆盖基础模板、多服务、自有 Dockerfile 与预期测试失败，4 个变体验证 pnpm、Yarn、Flask 和混合依赖。扩展 6 例使用无 Dockerfile 的代码，分别验证纯 javac、Maven、Ruby、PHP、Rust 和 .NET。另有 4 例框架服务覆盖 Gradle、Spring Boot Web、Rails API 和 Rack。可从仓库根目录单独执行扩展组或框架组。
 
 ```sh
 TC_REPORT=extended.json node tests/acceptance/run.mjs --extended

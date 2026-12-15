@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { inspectJava, renderJava } from '../src/imagebuild/java.mjs';
+import { inspectJava, renderJava } from '../skills/docker-build/src/imagebuild/java.mjs';
 import { javaFrameworks } from './acceptance/java-frameworks.mjs';
 
 const main = 'public class Main { public static void main(String[] args) {} }';

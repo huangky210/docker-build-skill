@@ -139,7 +139,7 @@ jobs:
         with:
           node-version: '22'
           package-manager-cache: false
-      - name: Verify Trivy 0.77.0 and run secret controls without a vulnerability DB
+      - name: Verify Trivy 0.77.0 and run image and standalone source controls
         run: |
           set -euo pipefail
           tool=$(mktemp -d "$RUNNER_TEMP/trivy.XXXXXXXX")
@@ -149,7 +149,14 @@ jobs:
             -o "$tool/trivy.tar.gz"
           echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $tool/trivy.tar.gz" | sha256sum --check -
           tar -xzf "$tool/trivy.tar.gz" -C "$tool" trivy
-          PATH="$tool:$PATH" TRIVY_CACHE_DIR="$tool/cache" node tests/ci-scan-real.mjs
+          export PATH="$tool:$PATH" TRIVY_CACHE_DIR="$tool/cache"
+          node tests/ci-scan-real.mjs
+          for attempt in 1 2 3; do
+            if trivy image --download-db-only --quiet --disable-telemetry; then break; fi
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            sleep 10
+          done
+          node tests/ci-source-real.mjs
 
   portability:
     name: Portability (${{ matrix.os }}, Node 22)
@@ -190,7 +197,7 @@ jobs:
           set +e
           node --test tests/skill-packaging.test.mjs tests/skill-portability.test.mjs \
             tests/image-scan.test.mjs tests/redaction.test.mjs tests/privacy-context.test.mjs \
-            tests/imagebuild-node-runtime.test.mjs > /tmp/skill-test.log 2>&1
+            tests/imagebuild-node-runtime.test.mjs tests/standalone.test.mjs tests/source-privacy.test.mjs > /tmp/skill-test.log 2>&1
           code=$?
           cat /tmp/skill-test.log
           if [ "$code" -ne 0 ]; then

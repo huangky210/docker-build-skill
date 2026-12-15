@@ -1,12 +1,6 @@
 #!/usr/bin/env node
-// 安装 docker-build 技能到本机 agent 宿主（Gemini CLI / Codex CLI / Claude Code / DSH）。
-//
-//   node bin/install-skill.mjs                            # 装到所有已存在的宿主
-//   node bin/install-skill.mjs --host gemini              # 只装一个：dsh | claude | codex | gemini
-//   node bin/install-skill.mjs --remove                   # 卸载
-//
-// 安装出来的是薄封装：SKILL.md（协议与路由）+ references/*.md（渐进披露）+ bin/tc(+tc.cmd) 启动器。
-// 启动器是跨平台 Node 脚本（不是 /bin/sh）：优先环境变量，其次项目内 toolchain/，最后安装时记录的路径。
+// node bin/install-skill.mjs [--host codex] [--check | --update | --remove]
+// 默认发现已有宿主。只安装完整的本地包，运行时无需安装器、仓库或 npm 缓存。
 import path from 'node:path';
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -14,14 +8,10 @@ import { fileURLToPath } from 'node:url';
 const TOOLCHAIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // Windows 上 HOME 可能缺失，用 USERPROFILE 兜底
 const HOME = process.env.HOME || process.env.USERPROFILE || '';
-// 共享的 Node 启动器模板（跨平台，不依赖 /bin/sh）
-const LAUNCHER_TEMPLATE = path.join(TOOLCHAIN_DIR, 'bin', 'tc-launcher.mjs');
-
-// 可安装的 skill：名字 → 源目录 + 指定工具链位置用的环境变量。
-const SKILLS = {
-  'docker-build': { dir: path.join('skills', 'docker-build'), envHome: 'DOCKER_BUILD_TOOLCHAIN_HOME' },
-};
 const DEFAULT_SKILL = 'docker-build';
+const BUNDLE = path.join(TOOLCHAIN_DIR, 'skills', DEFAULT_SKILL);
+const REPOSITORY = 'https://github.com/huangky210/docker-build-skill';
+const DIRECTORIES = ['bin', 'references', 'src', 'src/lib', 'src/imagebuild', 'web-build'];
 
 // 宿主 → 用户级 skills 目录。四个平台都遵循「<root>/skills/<name>/SKILL.md」约定：
 //   DSH/通用 agents：~/.agents/skills  （Gemini CLI、Codex 也认 .agents/skills 别名）
@@ -36,10 +26,14 @@ const HOSTS = {
 };
 
 function parseArgs(argv) {
-  const out = { hosts: [], remove: false, name: null, skill: DEFAULT_SKILL };
+  const out = { hosts: [], action: null, name: null, skill: DEFAULT_SKILL };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--remove') { out.remove = true; continue; }
+    if (['--check', '--update', '--remove'].includes(arg)) {
+      if (out.action) throw new Error('--check、--update 和 --remove 只能选择一项');
+      out.action = arg.slice(2);
+      continue;
+    }
     const match = /^--(host|name|skill)(?:=(.*))?$/.exec(arg);
     if (!match) throw new Error(`未知选项 ${arg}`);
     const value = match[2] ?? argv[++i];
@@ -51,8 +45,10 @@ function parseArgs(argv) {
   for (const key of out.hosts) {
     if (key !== 'all' && !Object.hasOwn(HOSTS, key)) throw new Error(`未知 host: ${key}（可选 ${Object.keys(HOSTS).join(' / ')} / all）`);
   }
-  if (!Object.hasOwn(SKILLS, out.skill)) throw new Error(`未知 skill: ${out.skill}`);
-  out.hosts = !out.hosts.length || out.hosts.includes('all') ? Object.keys(HOSTS) : [...new Set(out.hosts)];
+  if (out.skill !== DEFAULT_SKILL) throw new Error(`未知 skill: ${out.skill}`);
+  out.action ??= 'update';
+  out.discover = !out.hosts.length || out.hosts.includes('all');
+  out.hosts = out.discover ? Object.keys(HOSTS) : [...new Set(out.hosts)];
   out.name ??= out.skill;
   // 同时兼顾 POSIX 和 Windows，禁止路径分隔符、盘符、隐藏目录和设备名。
   if (!/^[a-z0-9][a-z0-9._-]{0,127}$/i.test(out.name) || out.name.endsWith('.')
@@ -64,28 +60,39 @@ function parseArgs(argv) {
 
 // 旧版记录没有文件清单，只认旧版实际生成的这五个文件。
 const LEGACY_FILES = ['SKILL.md', 'bin/tc', 'bin/tc.cmd', 'references/failure-playbook.md', 'references/stacks.md'];
+const fixedFiles = [...LEGACY_FILES, 'LICENSE', 'references/privacy.md', 'package.json', 'bin/toolchain.mjs',
+  'web-build/index.html', 'web-build/style.css', 'web-build/app.js'];
+const legacyFile = (name) => typeof name === 'string' &&
+  (LEGACY_FILES.includes(name) || /^references\/[a-z0-9][a-z0-9_.-]*\.md$/.test(name));
 const allowedFile = (name) => typeof name === 'string' &&
-  (LEGACY_FILES.includes(name) || /^references\/[a-z0-9][a-z0-9_.-]*\.md$/i.test(name));
+  (fixedFiles.includes(name) || legacyFile(name) || /^src\/(?:(?:imagebuild|lib)\/)?[a-z0-9][a-z0-9_.-]*\.mjs$/.test(name));
 
-async function contents(skill) {
-  const source = SKILLS[skill];
-  const base = path.join(TOOLCHAIN_DIR, source.dir);
-  const script = (await readFile(LAUNCHER_TEMPLATE, 'utf8'))
-    .replaceAll('__TC_HOME__', () => JSON.stringify(TOOLCHAIN_DIR))
-    .replaceAll('__SKILL_NAME__', skill)
-    .replaceAll('__ENV_HOME__', source.envHome);
-  const files = new Map([
-    ['SKILL.md', await readFile(path.join(base, 'SKILL.md'))],
-    ['bin/tc', script],
-    ['bin/tc.cmd', '@echo off\r\nnode "%~dp0tc" %*\r\n'],
-  ]);
-  const refs = await readdir(path.join(base, 'references'));
-  for (const name of refs.filter((name) => name.endsWith('.md')).sort()) {
-    const relative = 'references/' + name;
-    if (!allowedFile(relative)) throw new Error(`无效的参考文档路径 ${relative}`);
-    files.set(relative, await readFile(path.join(base, relative)));
+function validatePackage(pkg) {
+  if (pkg?.name !== 'docker-build-skill' || pkg.repository !== REPOSITORY ||
+      typeof pkg.version !== 'string' || !/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(pkg.version)) {
+    throw new Error('无法确认 docker-build 的安装归属或版本');
   }
-  return files;
+  return pkg.version;
+}
+
+// 分发范围只含文档和运行时文件。目录按从上至下的顺序检查，禁止沿目录链接复制。
+async function contents() {
+  const files = new Map();
+  await present(path.dirname(BUNDLE), true);
+  for (const dir of ['', ...DIRECTORIES]) {
+    const folder = path.join(BUNDLE, dir);
+    if (!(await present(folder, true))) throw new Error('技能包不完整，缺少 ' + folder);
+    for (const name of (await readdir(folder)).sort()) {
+      const rel = dir ? dir + '/' + name : name;
+      if (!allowedFile(rel)) continue;
+      const file = path.join(BUNDLE, rel);
+      if (!(await present(file))) throw new Error('技能包缺少 ' + rel);
+      files.set(rel, await readFile(file));
+    }
+  }
+  for (const file of fixedFiles) if (!files.has(file)) throw new Error('技能包缺少 ' + file);
+  const version = validatePackage(JSON.parse(files.get('package.json')));
+  return { files, version };
 }
 
 // 只把 ENOENT 当成不存在。逐层 lstat，不跟随目录链接或文件链接。
@@ -101,39 +108,81 @@ async function present(file, directory = false) {
   return true;
 }
 
-async function inspectHost(key, { skill, name, remove }, files) {
+// 技能目录从 GitHub 直接安装时没有 toolchain.json。只有带仓库身份、技能名和
+// 配套启动器的完整包才可接管，管理范围不包含新包分发清单以外的文件。
+async function directInstall(target, files) {
+  const pkg = path.join(target, 'package.json');
+  const skill = path.join(target, 'SKILL.md');
+  const launcher = path.join(target, 'bin/tc');
+  if (!(await present(pkg)) || !(await present(skill)) || !(await present(launcher)) ||
+      !/^---\r?\nname: docker-build\r?\n/.test(await readFile(skill, 'utf8')) ||
+      !/^#!\/usr\/bin\/env node\r?\n\/\/ docker-build/.test(await readFile(launcher, 'utf8'))) {
+    throw new Error('无法确认 ' + target + ' 的安装归属，拒绝覆盖或卸载');
+  }
+  let metadata;
+  try { metadata = JSON.parse(await readFile(pkg, 'utf8')); }
+  catch { throw new Error('无法确认 ' + target + ' 的安装归属，拒绝覆盖或卸载'); }
+  return { version: validatePackage(metadata), managed: [...files.keys()] };
+}
+
+async function ownership(target, files, { name, skill }) {
+  const manifest = path.join(target, 'toolchain.json');
+  if (!(await present(manifest))) return directInstall(target, files);
+  let record;
+  try { record = JSON.parse(await readFile(manifest, 'utf8')); }
+  catch { throw new Error('无法读取安装记录 ' + manifest); }
+  const legacy = record?.schema === undefined && record?.envHome === 'DOCKER_BUILD_TOOLCHAIN_HOME' &&
+    typeof record.toolchain === 'string' && path.isAbsolute(record.toolchain);
+  const current = record?.schema === 2 && record.repository === REPOSITORY && typeof record.version === 'string';
+  if ((!legacy && !current) || record.name !== name || record.skill !== skill ||
+      typeof record.installedAt !== 'string' || !Number.isFinite(Date.parse(record.installedAt))) {
+    throw new Error('无法确认 ' + target + ' 的安装归属，拒绝覆盖或卸载');
+  }
+  const managed = legacy && record.managedFiles === undefined ? LEGACY_FILES : record.managedFiles;
+  if (!Array.isArray(managed) || !managed.includes('SKILL.md') ||
+      !managed.every(legacy ? legacyFile : allowedFile) || new Set(managed).size !== managed.length) {
+    throw new Error('安装文件清单无效 ' + manifest);
+  }
+  return { managed, version: legacy ? '旧版' : record.version };
+}
+
+async function inspectHost(key, options, files) {
+  const { name, action, discover } = options;
   const root = HOSTS[key].root;
   const parent = path.join(root, 'skills');
   const target = path.join(parent, name);
-  if (!(await present(root, true))) {
-    console.log(`- ${key}: 跳过（${root} 不存在）`);
+  if (!(await present(root, true)) && discover) {
+    console.log('- ' + key + ' 跳过（' + root + ' 不存在）');
     return null;
   }
   if (!(await present(parent, true)) || !(await present(target, true))) {
-    return remove ? null : { key, target, fresh: true, managed: [] };
+    return action === 'remove' ? null : { key, target, fresh: true, managed: [] };
   }
-  const manifest = path.join(target, 'toolchain.json');
-  let record;
-  if (await present(manifest)) {
-    try { record = JSON.parse(await readFile(manifest, 'utf8')); } catch (error) {
-      throw new Error(`无法读取安装记录 ${manifest}，未修改该目录（${error.message}）`);
-    }
-  }
-  if (record?.name !== name || record.skill !== skill || record.envHome !== SKILLS[skill].envHome
-      || typeof record.toolchain !== 'string' || !path.isAbsolute(record.toolchain)
-      || typeof record.installedAt !== 'string' || !Number.isFinite(Date.parse(record.installedAt))) {
-    throw new Error(`无法确认 ${target} 的安装归属，拒绝覆盖或卸载。请先核对并移走同名目录。`);
-  }
-  const managed = record.managedFiles === undefined ? LEGACY_FILES : record.managedFiles;
-  if (!Array.isArray(managed) || !managed.every(allowedFile) || new Set(managed).size !== managed.length) {
-    throw new Error(`安装文件清单无效 ${manifest}`);
-  }
-  for (const sub of ['bin', 'references']) await present(path.join(target, sub), true);
+  for (const dir of DIRECTORIES) await present(path.join(target, dir), true);
+  const { managed, version } = await ownership(target, files, options);
   for (const rel of new Set([...managed, ...files.keys()])) {
     const file = path.join(target, rel);
-    if (await present(file) && !managed.includes(rel)) throw new Error(`拒绝覆盖用户文件 ${file}`);
+    if (await present(file) && action === 'update' && !managed.includes(rel)) {
+      throw new Error('拒绝覆盖用户文件 ' + file);
+    }
   }
-  return { key, target, fresh: false, managed };
+  return { key, target, fresh: false, managed, version };
+}
+
+async function checkHost({ key, target, managed, version: installed }, { version, files }) {
+  let match = installed === version && managed.length === files.size;
+  if (match) {
+    for (const [rel, data] of files) {
+      const file = path.join(target, rel);
+      if (!managed.includes(rel) || !(await present(file)) || !(await readFile(file)).equals(data)) {
+        match = false;
+        break;
+      }
+    }
+  }
+  console.log('- ' + key + ' ' + (installed || '未安装') + '，当前安装包 ' + version +
+    (match ? '，内容一致' : '，需要安装或更新'));
+  if (!match) process.exitCode = 2;
 }
 
 async function unlinkManaged(target, files) {
@@ -146,31 +195,33 @@ async function unlinkManaged(target, files) {
 async function removeHost({ key, target, managed }) {
   await unlinkManaged(target, [...managed, 'toolchain.json']);
   // 非空目录含有用户附加文件，保留原位。不对技能目录做递归删除。
-  for (const dir of [path.join(target, 'bin'), path.join(target, 'references'), target]) {
-    try { await rmdir(dir); } catch (error) {
+  for (const dir of [...DIRECTORIES].reverse().concat('')) {
+    if (dir && !managed.some(rel => rel.startsWith(dir + '/'))) continue;
+    const folder = path.join(target, dir);
+    try { await rmdir(folder); } catch (error) {
       if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
-      if (dir === target && error.code !== 'ENOENT') return console.log(`- ${key}: 已卸载，保留用户文件 ${target}`);
+      if (folder === target && error.code !== 'ENOENT') return console.log(`- ${key}: 已卸载，保留用户文件 ${target}`);
     }
   }
   console.log(`- ${key}: 已移除 ${target}`);
 }
 
-async function installHost({ key, target, fresh, managed }, { name, skill }, files) {
+async function installHost({ key, target, fresh, managed }, { name, skill }, { files, version }) {
   const parent = path.dirname(target);
   await mkdir(parent, { recursive: true });
   // 先完整生成到本次独有的临时目录，更新时用 rename 替换文件，避免写穿硬链接。
   const stage = await mkdtemp(path.join(parent, '.docker-build-'));
   try {
-    const record = { name, skill, toolchain: TOOLCHAIN_DIR, envHome: SKILLS[skill].envHome,
+    const record = { schema: 2, name, skill, version, repository: REPOSITORY,
       installedAt: new Date().toISOString(), managedFiles: [...files.keys()] };
-    for (const sub of ['bin', 'references']) await mkdir(path.join(stage, sub));
+    for (const sub of DIRECTORIES) await mkdir(path.join(stage, sub));
     for (const [rel, data] of files) await writeFile(path.join(stage, rel), data);
     await chmod(path.join(stage, 'bin', 'tc'), 0o755);
     await writeFile(path.join(stage, 'toolchain.json'), JSON.stringify(record, null, 2) + '\n');
     if (fresh) {
       await rename(stage, target);
     } else {
-      for (const sub of ['bin', 'references']) await mkdir(path.join(target, sub), { recursive: true });
+      for (const sub of DIRECTORIES) await mkdir(path.join(target, sub), { recursive: true });
       for (const rel of files.keys()) await rename(path.join(stage, rel), path.join(target, rel));
       await unlinkManaged(target, managed.filter((rel) => !files.has(rel)));
       await rename(path.join(stage, 'toolchain.json'), path.join(target, 'toolchain.json'));
@@ -178,40 +229,44 @@ async function installHost({ key, target, fresh, managed }, { name, skill }, fil
   } finally {
     await rm(stage, { recursive: true, force: true });
   }
-  console.log(`- ${key}: ${target}（${skill}：SKILL.md + references + bin/tc + bin/tc.cmd）`);
+  console.log('- ' + key + ' 已安装 ' + skill + ' ' + version + ' 到 ' + target);
 }
 
 async function main() {
+  if (['--help', '-h'].includes(process.argv[2])) {
+    console.log('docker-build-install [--host codex|claude|gemini|dsh|all] [--check|--update|--remove] [--name 目录名]');
+    console.log('默认安装或更新到已存在的宿主。指定单个宿主可创建目录。--check 只读，退出码 2 表示缺失或不同。');
+    return;
+  }
   const args = parseArgs(process.argv.slice(2));
-  const files = args.remove ? new Map() : await contents(args.skill);
+  const bundle = await contents();
   // 所有宿主先检查归属与文件类型，避免某个同名目录冲突时只改了一部分宿主。
   const targets = [];
   for (const key of args.hosts) {
-    const target = await inspectHost(key, args, files);
+    const target = await inspectHost(key, args, bundle.files);
     if (target) targets.push(target);
   }
-  if (args.remove) {
+  if (args.action === 'remove') {
     for (const target of targets) await removeHost(target);
+    if (!targets.length) console.log('没有需要卸载的技能');
     return;
   }
-  console.log(`安装 skill "${args.name}"（${args.skill}），工具链：${TOOLCHAIN_DIR}`);
-  for (const target of targets) await installHost(target, args, files);
-  if (targets.length === 0) {
-    console.error('没有安装到任何 host；请确认至少一个 host 配置目录存在');
-    process.exit(1);
+  if (args.action === 'check') {
+    for (const target of targets) await checkHost(target, bundle);
+    if (!targets.length) {
+      console.log('未发现宿主目录，当前安装包 ' + bundle.version);
+      process.exitCode = 2;
+    }
+    return;
   }
-  const envHome = SKILLS[args.skill].envHome;
-  console.log('\n用法（各宿主一致）：');
-  console.log(`  直接跑启动器：<技能目录>/bin/tc build ...   （Windows：<技能目录>\\bin\\tc.cmd build ...）`);
-  console.log('  或把 <技能目录>/bin 加进 PATH 后：tc build ...');
-  console.log('  tc build <代码目录或压缩包> --dry-run  先看要确认什么；去掉 --dry-run 开始构建');
-  console.log('  tc build-serve                        起 Web 界面（默认 http://127.0.0.1:4820）');
-  console.log(`工具链位置：默认用安装时记录的路径；可用 ${envHome} 覆盖；项目内有 toolchain/ 时优先用项目内的。`);
-  console.log('重装：node bin/install-skill.mjs');
-  console.log('卸载：node bin/install-skill.mjs --remove');
+  if (!targets.length) throw new Error('没有安装到任何 host，请指定 --host codex 或其他宿主');
+  for (const target of targets) await installHost(target, args, bundle);
+  console.log('重新打开宿主后即可使用 docker-build。也可直接运行以下命令。');
+  console.log('  node "' + path.join(targets[0].target, 'bin', 'tc') + '" --help');
+  console.log('运行同一条安装命令即可更新，追加 --check 可比较版本和文件，追加 --remove 可卸载。');
 }
 
 main().catch((error) => {
-  console.error(`✗ ${error.message}`);
-  process.exit(1);
+  console.error('✗ ' + error.message);
+  process.exitCode = 1;
 });

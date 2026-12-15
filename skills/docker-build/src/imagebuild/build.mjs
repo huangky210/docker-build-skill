@@ -229,10 +229,11 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, network = 
     }
     report.buildLog = (buildResult.tail || '').split('\n').slice(-40).join('\n');
     if (buildResult.code !== 0) {
-      step('构建镜像', 'failed', buildResult.killed ? '构建超时（' + seconds + ' 秒）' : `docker build 退出码 ${buildResult.code}`);
+      const dockerMissing = buildResult.code === 127 && /spawn docker ENOENT/.test(buildResult.tail);
+      step('构建镜像', 'failed', dockerMissing ? '未找到 Docker' : buildResult.killed ? '构建超时（' + seconds + ' 秒）' : `docker build 退出码 ${buildResult.code}`);
       report.ok = false;
       report.failedAt = 'build';
-      report.nextSteps = buildResult.killed ? ['检查依赖下载和编译耗时，可用 --build-timeout <秒> 调整单次构建时限'] : ['看上面构建日志定位原因（常见：--base 不对、依赖装不上、--compile 命令错误）', '改完对应参数后重跑 tc build'];
+      report.nextSteps = dockerMissing ? ['安装并启动 Docker，用 tc doctor 检查连接'] : buildResult.killed ? ['检查依赖下载和编译耗时，可用 --build-timeout <秒> 调整单次构建时限'] : ['看上面构建日志定位原因（常见：--base 不对、依赖装不上、--compile 命令错误）', '改完对应参数后重跑 tc build'];
       return report;
     }
     const buildMs = Date.now() - buildStarted;

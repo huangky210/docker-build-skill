@@ -34,7 +34,7 @@ async function api(path, options = {}) {
 // ---------------------------------------------------------------- 扫描
 function setBusy(value) {
   busy = value;
-  for (const selector of ['#source', '#scan', '#upload', '#service', '#module', '#plan-list', '#env-file', '#network', '#build-secret', '#privacy', '#image-scan', '#revert', '#build']) {
+  for (const selector of ['#source', '#scan', '#check-privacy', '#check-vuln', '#upload', '#service', '#module', '#plan-list', '#env-file', '#network', '#build-secret', '#privacy', '#image-scan', '#revert', '#build']) {
     $(selector).disabled = value;
   }
   $('#decide-actions').querySelectorAll('button').forEach((button) => { button.disabled = value; });
@@ -43,6 +43,8 @@ function setBusy(value) {
 }
 
 function clearPlan() {
+  $('#check-result').classList.add('hidden');
+  $('#check-result').textContent = '';
   plan = null;
   editBase = null;
   $('#env-file').value = '';
@@ -146,7 +148,7 @@ async function uploadArchive(file) {
     $('#upload').value = '';
     setBusy(false);
   }
-  await scan();
+  $('#scan-hint').textContent = '请选择独立扫描或预览构建计划。';
 }
 
 const PLATFORMS = ['linux/amd64', 'linux/arm64'];
@@ -543,6 +545,39 @@ async function cancel() {
   }
 }
 
+async function inspect(mode) {
+  if (busy) return;
+  const typed = $('#source').value.trim();
+  const path = typed || uploaded?.path;
+  if (!path) return toast('先填源码路径或上传压缩包', 'bad');
+  const controller = new AbortController();
+  const stop = $('#stop-check');
+  const hint = $('#scan-hint');
+  const output = $('#check-result');
+  setBusy(true);
+  clearPlan();
+  $('#step-run').classList.add('hidden');
+  $('#subtitle').textContent = '仅检查源码，不构建镜像';
+  stop.classList.remove('hidden');
+  stop.onclick = () => controller.abort();
+  try {
+    if (typed) await dropUpload();
+    hint.textContent = mode === 'privacy' ? '正在检查敏感文件和疑似密钥…' : '正在检查依赖漏洞，首次更新漏洞库可能需要几分钟…';
+    const report = await api('/api/inspect', { method: 'POST', body: { mode, path }, signal: controller.signal });
+    hint.textContent = report.coverage.partial ? '覆盖不完整，请查看跳过项。' : '扫描完成，请复核发现和检查范围。';
+    output.textContent = report.detail;
+    output.classList.remove('hidden');
+  } catch (error) {
+    hint.textContent = controller.signal.aborted ? '已停止扫描' : error.message;
+  } finally {
+    stop.onclick = null;
+    stop.classList.add('hidden');
+    setBusy(false);
+  }
+}
+
+$('#check-privacy').onclick = () => inspect('privacy');
+$('#check-vuln').onclick = () => inspect('vuln');
 $('#scan').onclick = () => scan();
 $('#module').onchange = () => scan(plan?.service, $('#module').value || undefined);
 $('#service').onchange = () => scan($('#service').value);

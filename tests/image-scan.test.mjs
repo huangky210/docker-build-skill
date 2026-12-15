@@ -5,7 +5,7 @@ import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile }
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { scanImage, summarizeScan, validateScanOptions } from '../src/imagebuild/image-scan.mjs';
+import { scanImage, summarizeScan, validateScanOptions } from '../skills/docker-build/src/imagebuild/image-scan.mjs';
 
 const id = 'sha256:' + 'a'.repeat(64);
 const privateText = 'synthetic-never-show-this-marker';

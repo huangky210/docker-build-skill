@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { collectLines, redactSecrets, redactPayload } from '../src/redaction.mjs';
-import { runCommand } from '../src/runtime.mjs';
-import { runtimeRedactor } from '../src/imagebuild/inputs.mjs';
-import { buildTimeout, shouldRetryBuild } from '../src/imagebuild/build.mjs';
+import { collectLines, redactSecrets, redactPayload } from '../skills/docker-build/src/redaction.mjs';
+import { runCommand } from '../skills/docker-build/src/runtime.mjs';
+import { runtimeRedactor } from '../skills/docker-build/src/imagebuild/inputs.mjs';
+import { buildTimeout, shouldRetryBuild } from '../skills/docker-build/src/imagebuild/build.mjs';
 
 test('URL、授权头和查询参数只保留诊断信息，普通错误正常显示', () => {
   const input = 'error https://dev:fixtureA@registry.invalid/path?key=fixtureB&n=10&access_token=fixtureC\n' +

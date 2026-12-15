@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { startBuildServer } from '../src/imagebuild/web.mjs';
+import { startBuildServer } from '../skills/docker-build/src/imagebuild/web.mjs';
 
 const TOOLCHAIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -202,7 +202,7 @@ test('中断 API：cancel 后任务为 cancelled，且没有残留容器', { ski
 });
 
 test('页面脚本没有语法错误（浏览器会直接加载）', async () => {
-  const text = await readFile(path.join(TOOLCHAIN, 'web-build', 'app.js'), 'utf8');
+  const text = await readFile(path.join(TOOLCHAIN, 'skills', 'docker-build', 'web-build', 'app.js'), 'utf8');
   // 用动态 import 检查语法（模块里有 DOM 引用，报 document 未定义属预期）
   await assert.doesNotReject(async () => {
     try { await import(`data:text/javascript,${encodeURIComponent(text)}`); } catch (error) {

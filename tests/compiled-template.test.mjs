@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { inspectDotnet, inspectRust, renderDotnet, renderRust } from '../src/imagebuild/compiled.mjs';
+import { inspectDotnet, inspectRust, renderDotnet, renderRust } from '../skills/docker-build/src/imagebuild/compiled.mjs';
 
 async function project(t, files) {
   const root = await mkdtemp(path.join(tmpdir(), 'tc-compiled-'));

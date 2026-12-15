@@ -8,7 +8,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { createBuildServer, startBuildServer } from '../src/imagebuild/web.mjs';
+import { createBuildServer, startBuildServer } from '../skills/docker-build/src/imagebuild/web.mjs';
 
 function requests(url) {
   async function api(route, body, status = 200, method = body ? 'POST' : 'GET') {

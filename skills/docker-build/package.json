@@ -1,0 +1,11 @@
+{
+  "name": "docker-build-skill",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "repository": "https://github.com/huangky210/docker-build-skill",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  }
+}

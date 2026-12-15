@@ -1,9 +1,9 @@
 {
   "name": "docker-build-skill",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "自动打镜像（docker-build）：扫描 → 逐项确认/覆盖 → 构建镜像 → 冒烟 → 测试；可作为 agent 技能装到 Gemini CLI / Codex CLI / Claude Code / DSH，也可直接 CLI / Web 使用",
+  "description": "docker-build 支持独立源码隐私扫描、依赖漏洞扫描、自动构建和验证 Docker 镜像",
   "license": "MIT",
   "scripts": {
     "test": "node --test tests/*.test.mjs",
@@ -16,5 +16,13 @@
   },
   "engines": {
     "node": ">=18"
-  }
+  },
+  "repository": "https://github.com/huangky210/docker-build-skill",
+  "bin": {
+    "docker-build-install": "bin/install-skill.mjs"
+  },
+  "files": [
+    "bin",
+    "skills/docker-build"
+  ]
 }

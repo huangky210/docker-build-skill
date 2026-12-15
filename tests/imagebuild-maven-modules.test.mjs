@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { scanSource } from '../src/imagebuild/scan.mjs';
-import { buildPlan, validatePlan } from '../src/imagebuild/plan.mjs';
-import { renderDockerfile } from '../src/imagebuild/dockerfile.mjs';
-import { inspectJava } from '../src/imagebuild/java.mjs';
+import { scanSource } from '../skills/docker-build/src/imagebuild/scan.mjs';
+import { buildPlan, validatePlan } from '../skills/docker-build/src/imagebuild/plan.mjs';
+import { renderDockerfile } from '../skills/docker-build/src/imagebuild/dockerfile.mjs';
+import { inspectJava } from '../skills/docker-build/src/imagebuild/java.mjs';
 import { mavenModules } from './acceptance/maven-modules.mjs';
 
 const fixture = mavenModules['maven-modules'];

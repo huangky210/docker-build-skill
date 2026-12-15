@@ -6,10 +6,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { scanSource } from '../src/imagebuild/scan.mjs';
-import { buildPlan, renderPlan, FIELDS } from '../src/imagebuild/plan.mjs';
-import { renderDockerfile } from '../src/imagebuild/dockerfile.mjs';
-import { startBuildServer } from '../src/imagebuild/web.mjs';
+import { scanSource } from '../skills/docker-build/src/imagebuild/scan.mjs';
+import { buildPlan, renderPlan, FIELDS } from '../skills/docker-build/src/imagebuild/plan.mjs';
+import { renderDockerfile } from '../skills/docker-build/src/imagebuild/dockerfile.mjs';
+import { startBuildServer } from '../skills/docker-build/src/imagebuild/web.mjs';
 
 const TOOLCHAIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(TOOLCHAIN, 'bin', 'toolchain.mjs');
@@ -265,7 +265,7 @@ test('Web 计划接口：带前后端依赖/多语言/全部可改字段；能�
 
 test('Web 页面：支持折叠依赖面板、语言多选 chips、所有字段输入可编辑', async () => {
   const { readFile } = await import('node:fs/promises');
-  const app = await readFile(path.join(TOOLCHAIN, 'web-build', 'app.js'), 'utf8');
+  const app = await readFile(path.join(TOOLCHAIN, 'skills', 'docker-build', 'web-build', 'app.js'), 'utf8');
   assert.match(app, /DEPS_PANELS/, '缺少前后端依赖面板配置');
   assert.match(app, /<details class="dep-panel"/, '依赖面板应为可折叠的 details');
   assert.match(app, /前端依赖/, '缺前端依赖面板');
@@ -277,7 +277,7 @@ test('Web 页面：支持折叠依赖面板、语言多选 chips、所有字段�
   assert.match(app, /normalizeForCompare/, '需要按「与扫描结果的差异」收集人工修改');
   assert.match(app, /overrides\.source/, '源码字段修改后应走新路径');
   // 每个 FIELDS 定义的字段在页面里都应能渲染成输入控件（由通用 data-key 渲染）
-  const planSrc = await readFile(path.join(TOOLCHAIN, 'src', 'imagebuild', 'plan.mjs'), 'utf8');
+  const planSrc = await readFile(path.join(TOOLCHAIN, 'skills', 'docker-build', 'src', 'imagebuild', 'plan.mjs'), 'utf8');
   const fieldKeys = [...planSrc.matchAll(/\{ key: '([a-zA-Z]+)', group:/g)].map((m) => m[1]);
   assert.equal(fieldKeys.length, FIELDS.length, 'FIELDS 数量应与源码一致');
   for (const key of fieldKeys) assert.ok(FIELDS.some((f) => f.key === key), `FIELDS 缺少 ${key}`);

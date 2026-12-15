@@ -7,10 +7,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { analyzeProject } from '../src/imagebuild/analyze.mjs';
-import { scanSource } from '../src/imagebuild/scan.mjs';
-import { buildPlan } from '../src/imagebuild/plan.mjs';
-import { startBuildServer } from '../src/imagebuild/web.mjs';
+import { analyzeProject } from '../skills/docker-build/src/imagebuild/analyze.mjs';
+import { scanSource } from '../skills/docker-build/src/imagebuild/scan.mjs';
+import { buildPlan } from '../skills/docker-build/src/imagebuild/plan.mjs';
+import { startBuildServer } from '../skills/docker-build/src/imagebuild/web.mjs';
 
 const TOOLCHAIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(TOOLCHAIN, 'bin', 'toolchain.mjs');
