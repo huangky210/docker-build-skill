@@ -7,4 +7,3 @@ artifacts/
 out/
 .baseline*/
 .trials/
-tc-*
