@@ -41,7 +41,7 @@ http.createServer((req, res) => {
 const ENV_APP = {
   'package.json': { name: 'web-env', version: '1.0.0', type: 'module', scripts: { start: 'node src/server.mjs' } },
   'src/server.mjs': `import http from 'node:http';
-if (!process.env.API_KEY) { console.error('以下环境变量必须填写：API_KEY'); process.exit(1); }
+if (!process.env.API_KEY) { console.error('以下环境变量必须填写：API_KEY'); console.error('npm error code 1'); console.error('npm error command failed'); process.exit(1); }
 http.createServer((req, res) => res.end('ok')).listen(6500);
 `,
 };

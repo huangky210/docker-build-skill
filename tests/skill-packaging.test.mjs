@@ -25,14 +25,14 @@ async function makeHome() {
 }
 
 test('SKILL.md：frontmatter 完整、references 链接有效、协议关键词齐全、保持精简', async () => {
-  const text = await readFile(path.join(SKILL_DIR, 'SKILL.md'), 'utf8');
-  const front = /^---\n([\s\S]*?)\n---\n/.exec(text)?.[1] || '';
+  const text = (await readFile(path.join(SKILL_DIR, 'SKILL.md'), 'utf8')).replace(/\r\n/g, '\n');
+  const front = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(text)?.[1] || '';
   assert.match(front, /^name: docker-build$/m);
   const desc = /^description: (.+)$/m.exec(front)?.[1] || '';
   for (const word of ['镜像', '构建', '确认', '中断']) assert.ok(desc.includes(word), `description 缺触发词：${word}`);
   assert.match(front, /^when_to_use: /m);
   assert.match(front, /^allowed-tools: Read Bash Glob Grep Write Edit$/m);
-  assert.ok(text.split('\n').length <= 250, 'SKILL.md 应保持精简（≤250 行）');
+  assert.ok(text.split(/\r?\n/).length <= 250, 'SKILL.md 应保持精简（≤250 行）');
 
   const links = [...text.matchAll(/\]\(([^)]+\.md)\)/g)].map((m) => m[1]);
   assert.ok(links.length >= 2, 'SKILL 应链接 references');
@@ -92,25 +92,25 @@ test('CLI 帮助与退出码：--help 退出 0、无命令/未知命令退出 2'
 });
 
 test('README / package / 文档：GitHub 安装入口、必需说明、本地链接有效', async () => {
-  const readme = await readFile(path.join(ROOT, 'README.md'), 'utf8');
+  const readme = (await readFile(path.join(ROOT, 'README.md'), 'utf8')).replace(/\r\n/g, '\n');
   assert.match(readme, /github\.com\/huangky210\/docker-build-skill/);
   assert.match(readme, /install-skill\.mjs --skill docker-build/);
   assert.match(readme, /git clone https:\/\/github\.com\/huangky210\/docker-build-skill\.git/);
   for (const word of ['--set', '多语言', '候选', '前端依赖', '后端依赖', '折叠', 'build-serve', 'DOCKER_BUILD_TOOLCHAIN_HOME']) {
     assert.ok(readme.includes(word), `README 缺：${word}`);
   }
-  const pkg = JSON.parse(await readFile(path.join(ROOT, 'package.json'), 'utf8'));
+  const pkg = JSON.parse((await readFile(path.join(ROOT, 'package.json'), 'utf8')).replace(/\r\n/g, '\n'));
   assert.equal(pkg.name, 'docker-build-skill');
   assert.equal(pkg.type, 'module');
   assert.ok(!pkg.dependencies || Object.keys(pkg.dependencies).length === 0, '仓库应零外部依赖（无需 npm install）');
   assert.match(pkg.scripts.audit, /audit-skill/);
   assert.equal(pkg.license, 'MIT', 'package.json 应声明 MIT 许可');
-  const license = await readFile(path.join(ROOT, 'LICENSE'), 'utf8');
+  const license = (await readFile(path.join(ROOT, 'LICENSE'), 'utf8')).replace(/\r\n/g, '\n');
   assert.match(license, /^MIT License/m);
   assert.match(license, /Copyright \(c\) 2026/);
   assert.match(readme, /\[MIT\]\(LICENSE\)/);
   // GitHub Actions：Ubuntu 全量测试+审计；三平台可移植性；不依赖仓库密钥
-  const workflow = await readFile(path.join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+  const workflow = (await readFile(path.join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8')).replace(/\r\n/g, '\n');
   for (const word of ['node --test tests/*.test.mjs', 'audit-skill.mjs', 'windows-latest', 'macos-latest', 'ubuntu-latest', 'node-version', 'install-skill.mjs']) {
     assert.ok(workflow.includes(word), `CI workflow 缺：${word}`);
   }
@@ -124,8 +124,8 @@ test('README / package / 文档：GitHub 安装入口、必需说明、本地链
   }
 
   // 文档覆盖三平台 + 交付说明齐全 + 不再引用已移除的 algorithm-delivery/旧目录
-  const hosts = await readFile(path.join(ROOT, 'docs', 'HOSTS.md'), 'utf8');
-  const delivery = await readFile(path.join(ROOT, 'docs', 'DOCKER-BUILD-SKILL.md'), 'utf8');
+  const hosts = (await readFile(path.join(ROOT, 'docs', 'HOSTS.md'), 'utf8')).replace(/\r\n/g, '\n');
+  const delivery = (await readFile(path.join(ROOT, 'docs', 'DOCKER-BUILD-SKILL.md'), 'utf8')).replace(/\r\n/g, '\n');
   for (const word of ['gemini', 'codex', 'claude code', '.gemini/skills', '.codex/skills', '.claude/skills']) {
     assert.ok(hosts.toLowerCase().includes(word) || readme.toLowerCase().includes(word), `缺平台说明：${word}`);
   }
