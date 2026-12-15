@@ -38,6 +38,13 @@ test('安装器兼容旧记录，重装和卸载都保留额外文件', async (t
   const record = JSON.parse(await readFile(marker, 'utf8'));
   delete record.managedFiles;
   await writeFile(marker, JSON.stringify(record));
+  // This reference did not exist in the legacy format. A user-created file
+  // with the same name must still be protected on upgrade.
+  const privacy = join(target, 'references', 'privacy.md');
+  await writeFile(privacy, '本地隐私说明');
+  assert.match(run(options, false), /拒绝覆盖用户文件/);
+  assert.equal(await readFile(privacy, 'utf8'), '本地隐私说明');
+  await unlink(privacy);
   const extras = ['我的设置.txt', 'bin/custom', 'references/local.md'];
   for (const rel of extras) await writeFile(join(target, rel), '自定义');
   await writeFile(join(target, 'SKILL.md'), '旧版');
@@ -45,6 +52,7 @@ test('安装器兼容旧记录，重装和卸载都保留额外文件', async (t
   assert.deepEqual(await readFile(join(target, 'SKILL.md')), await readFile(original));
   const updated = JSON.parse(await readFile(marker, 'utf8'));
   assert.ok(updated.managedFiles.includes('SKILL.md'));
+  assert.ok(updated.managedFiles.includes('references/privacy.md'));
   for (const rel of extras) assert.equal(await readFile(join(target, rel), 'utf8'), '自定义');
   assert.match(run([...options, '--remove']), /保留用户文件/);
   for (const rel of [...updated.managedFiles, 'toolchain.json']) assert.ok(!existsSync(join(target, rel)));

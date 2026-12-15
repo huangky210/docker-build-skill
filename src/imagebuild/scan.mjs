@@ -297,6 +297,38 @@ function backendSummary(primaryStack, analysis) {
   return '已核查，无后端依赖';
 }
 
+// 开发入口、工具安装和浏览器初始化仅适用于自动生成的独立 Node 服务。
+function nodeRuntime(analysis, inspected, notes) {
+  const hints = analysis.dependencies.node.runtime;
+  if (!hints) return null;
+  const runner = inspected.manager === 'npm' ? 'npm run' : inspected.manager;
+  if (hints.serve) {
+    inspected.start = runner + ' serve';
+    inspected.startFrom = 'start 含开发服务器或监听重启，serve 提供独立服务入口';
+  }
+  if (analysis.signals.loopback.length) {
+    notes.push('源码中有服务默认仅监听本机。请核对运行时变量 ' + analysis.signals.loopback.join('、') + '，需要容器端口映射时可通过 --runtime-env-file 设置为 0.0.0.0。');
+  }
+  const { python, chromium } = hints;
+  if (!python.length && !chromium) return null;
+  const apt = new Set();
+  if (python.length) {
+    for (const pkg of ['python3', 'python3-venv', 'python3-pip', 'git', 'curl']) apt.add(pkg);
+    const packages = analysis.dependencies.python.packages;
+    if (packages.some((p) => /^(opencv(?:-contrib)?-python|paddleocr)$/i.test(p))) {
+      for (const pkg of ['libgl1', 'libglib2.0-0', 'libgomp1']) apt.add(pkg);
+    }
+  }
+  for (const tool of analysis.signals.tools) {
+    apt.add(['pdftoppm', 'pdfinfo'].includes(tool) ? 'poppler-utils' : tool);
+  }
+  const system = analysis.dependencies.system;
+  system.byManager.apt = [...new Set([...system.byManager.apt, ...apt])];
+  system.packages = [...new Set([...system.packages, ...apt])];
+  if (apt.size) system.sources.push('Node 工具脚本与依赖');
+  return { python, chromium, runner };
+}
+
 /**
  * 扫描源码，返回打镜像所需的全部事实。
  * @param {string} sourceDir 代码目录（已解包的）
@@ -344,6 +376,7 @@ export async function scanSource(sourceDir, { service, module } = {}) {
     throw new Error('--module 仅适用于自动生成的 Maven 或 npm workspaces 项目');
   }
   const inspected = stack ? await stack.inspect(stackDir, analysis, excludeDirs, { module }) : {};
+  const runtime = !hasDockerfile && !workspace && stackId === 'node' ? nodeRuntime(analysis, inspected, notes) : null;
   if (workspace && stackId === 'node') {
     Object.assign(inspected, workspace, { startFrom: 'npm workspace', buildFrom: 'npm workspace', testFrom: 'npm workspace' });
     notes.push(...workspace.notes);
@@ -375,9 +408,10 @@ export async function scanSource(sourceDir, { service, module } = {}) {
   // 默认 Node 镜像走 alpine；若扫描到 apt 系系统包（来自脚本、且没有 Dockerfile），
   // 换成 Debian 系基础镜像，apt 包才能真的装上（映射不了的包仍会在 Dockerfile 里标明）。
   const systemManagers = analysis.dependencies.system.byManager;
-  if (detected && !hasDockerfile && stackId === 'node' && systemManagers.apt.length > 0 && systemManagers.apk.length === 0) {
+  if (runtime || detected && !hasDockerfile && stackId === 'node' && systemManagers.apt.length > 0 && systemManagers.apk.length === 0) {
     const major = inspected.versionHint || 22;
-    facts.baseImage = fact(`node:${major}-bookworm`, `Node.js 推断（${major}）+ 检测到 apt 系统包，选 Debian 系基础镜像便于安装`, 'medium');
+    const reason = runtime ? '项目有独立 Python 环境或 Playwright 浏览器安装步骤' : '检测到 apt 系统包';
+    facts.baseImage = fact(`node:${major}-bookworm`, `Node.js 推断（${major}）+ ${reason}，选 Debian 系基础镜像便于安装`, 'medium');
   }
 
   // ③ 依赖安装 / 编译 / 启动 / 测试
@@ -437,7 +471,7 @@ export async function scanSource(sourceDir, { service, module } = {}) {
     facts.pythonPackages = fact(null, pyFiles.length ? '有 Python 清单但没解析出包名' : '未发现 Python 依赖清单', 'low');
   }
   facts.systemPackages = analysis.dependencies.system.packages.length
-    ? fact(analysis.dependencies.system.packages, `Dockerfile/脚本里的 apt / apk / yum install（${analysis.dependencies.system.sources.join('、')}）`, 'high')
+    ? fact(analysis.dependencies.system.packages, `${runtime ? '推断系统包' : 'Dockerfile/脚本里的 apt / apk / yum install'}（${analysis.dependencies.system.sources.join('、')}）`, runtime ? 'medium' : 'high')
     : fact(null, '没有发现系统包安装', 'low');
   facts.backendDeps = fact(backendSummary(stackId, analysis), '依赖生态核查（analyzeProject）', 'high');
 
@@ -471,6 +505,7 @@ export async function scanSource(sourceDir, { service, module } = {}) {
   return {
     sourceDir,
     stack: stackId,
+    nodeRuntime: runtime,
     templateMeta,
     module: inspected.module || null, modules: inspected.modules || [],
     manager: inspected.manager,

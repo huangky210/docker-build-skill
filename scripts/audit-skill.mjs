@@ -62,6 +62,10 @@ export const CHECKS = [
   { id: 'E4', group: '错误处理', label: '失败报告同时给出日志（构建失败贴构建日志、冒烟失败贴容器日志）', fix: '在 renderReport 里按 failedAt 输出对应日志尾部' },
   { id: 'E5', group: '错误处理', label: '失败决策真正执行对应动作（忽略探活继续跑测试 / env·健康重试保留 env / 无缓存重试）', fix: 'cli.mjs 失败循环按选择重跑 buildImage，不再只改报告' },
   { id: 'E6', group: '错误处理', label: '探活期间容器退出快速失败（不空等 60s）', fix: 'probeHttp/probeTcp 周期性检查容器状态并按「启动后退出」失败' },
+  // ── 隐私与镜像扫描 ──
+  { id: 'V1', group: '隐私与镜像扫描', label: '敏感文件预检、严格阻断与上下文过滤', fix: '核对 --privacy-strict、sensitiveFiles、复制前阻断及 references/privacy.md 链接' },
+  { id: 'V2', group: '隐私与镜像扫描', label: '日志脱敏、交付文件权限与分享前检查', fix: '检查日志采集、运行时脱敏、tar 和扫描产物发布前的 0600 权限及分享说明' },
+  { id: 'V3', group: '隐私与镜像扫描', label: '独立扫描与构建扫描均支持按严重性阻断，摘要不含密钥值', fix: '核对 tc scan、构建参数 --scan、--scan-fail-on、脱敏摘要及隐私说明' },
   // ── 文档 ──
   { id: 'D1', group: '文档', label: 'SKILL.md 保持精简（≤250 行），细节放 references', fix: '把长内容移到 references' },
   { id: 'D2', group: '文档', label: 'README 写清技能安装方式', fix: '在 README 加「作为 agent 技能使用」' },
@@ -237,6 +241,45 @@ async function auditSkill(skillId) {
     /skipSmoke: true/.test(cliSrc) && /noCache: true/.test(cliSrc) && /ignoreProbe|忽略探活/.test(cliSrc) && /envFile/.test(cliSrc),
     '失败决策真实重跑（skip-smoke 跑测试 / 无缓存 / env 保留）');
   record('E6', /checkExited/.test(buildSrc) && /probeHttp\([^)]*readState\)/.test(buildSrc), '探活期间检测容器退出并快速失败');
+
+  const source = (name) => readFile(path.join(TOOLCHAIN, 'src', name), 'utf8').catch(() => '');
+  const privacyDoc = await readFile(path.join(refDir, 'privacy.md'), 'utf8').catch(() => '');
+  const privacySrc = await source('imagebuild/privacy.mjs');
+  const dockerSrc = await source('imagebuild/dockerfile.mjs');
+  record('V1', links.includes('privacy.md') && privacyDoc.includes('--privacy-strict') &&
+    binSrc.includes('--privacy-strict') && cliSrc.includes('await applyPrivacy(') && cliSrc.includes('privacyStrict') && cliSrc.includes('sensitiveFiles') &&
+    privacySrc.includes('privacyStrict') && privacySrc.includes('blockers.push(') && privacySrc.includes('sensitiveFiles') &&
+    /contextPrivacy\([\s\S]*?blockers\.length[\s\S]*?await cp\(/.test(dockerSrc) && dockerSrc.includes('accept(src,') &&
+    buildSrc.includes('privacyStrict') && buildSrc.includes('report.sensitiveFiles'),
+    '检查 CLI 预检、复制前阻断、文件过滤、构建报告及隐私说明');
+
+  // 用合成数据验证纯函数，不调用 Docker 或 Trivy，不读取真实凭据。
+  const sample = 'audit-fixture-value';
+  const redaction = await import('../src/redaction.mjs').catch(() => null);
+  const scanner = await import('../src/imagebuild/image-scan.mjs').catch(() => null);
+  const scanSrcText = await source('imagebuild/image-scan.mjs');
+  const privatePublish = /await chmod\(staged,\s*0o600\)[\s\S]*?await rename\(staged,/;
+  const redacted = redaction?.redactSecrets?.('Authorization: Bearer ' + sample + '\nhttps://u:' + sample + '@example.invalid/?token=' + sample) || '';
+  record('V2', redacted.includes('[REDACTED]') && !redacted.includes(sample) &&
+    (await source('runtime.mjs')).includes('collectLines(') && buildSrc.includes('runtimeRedactor(') &&
+    privatePublish.test(cliSrc) && privatePublish.test(scanSrcText) &&
+    privacyDoc.includes('0600') && privacyDoc.includes('分享前检查'),
+    '验证令牌和 URL 脱敏，核对日志入口、原子发布前权限和分享说明');
+
+  const imageId = 'sha256:' + 'a'.repeat(64);
+  let check;
+  try {
+    check = scanner?.summarizeScan?.({
+      SchemaVersion: 2, Metadata: { ImageID: imageId },
+      Results: [{ Target: 'sample.txt', Secrets: [{ Severity: 'HIGH', RuleID: 'audit', Match: sample, Code: { Lines: [sample] } }] }],
+    }, imageId, { scanners: ['secret'], failOn: 'HIGH' });
+  } catch { /* 接口不兼容时记录缺口，继续检查其余项。 */ }
+  record('V3', /command === 'scan'/.test(binSrc) && binSrc.includes('await cmdScan(') &&
+    (await source('imagebuild/scan-cli.mjs')).includes('await scanImage(imageId,') &&
+    cliSrc.includes('await requestedScan(') && buildSrc.includes('await scanImage(imageId,') && /failedAt: 'scan'/.test(buildSrc) &&
+    check?.ok === false && check.status === 'blocked' && check.summary?.secrets === 1 && !JSON.stringify(check).includes(sample) &&
+    /--scan(?![\w-])/.test(privacyDoc) && privacyDoc.includes('--scan-fail-on'),
+    '验证 HIGH 合成密钥命中的阻断与摘要，核对两个 CLI 入口及阈值说明');
 
   const lines = skillText.split('\n').length;
   record('D1', lines <= 250, `${lines} 行`);

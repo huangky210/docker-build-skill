@@ -54,6 +54,23 @@
           <label for="build-secret">私有依赖配置</label>
           <input id="build-secret" placeholder="例如 npmrc=/外部目录/配置文件，只填路径，不粘贴凭据" autocomplete="off" />
         </div>
+        <div class="row env-row">
+          <label for="privacy">敏感文件</label>
+          <select id="privacy">
+            <option value="warn">发现风险时提示</option>
+            <option value="strict">严格模式，发现风险时停止构建</option>
+          </select>
+        </div>
+        <div class="row env-row">
+          <label for="image-scan">镜像扫描</label>
+          <select id="image-scan" aria-describedby="scan-note">
+            <option value="">关闭</option>
+            <option value="secret">仅检查密钥，发现即阻断</option>
+            <option value="none">检查漏洞和密钥，仅报告</option>
+            <option value="high">检查漏洞和密钥，高危及以上阻断</option>
+          </select>
+        </div>
+        <p class="hint" id="scan-note">开启后会在启动镜像前调用本机 Trivy。漏洞库可能联网更新。</p>
         <div class="row actions">
           <button id="revert" class="ghost">还原扫描值</button>
           <span class="spacer"></span>

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// docker-build CLI entry: build | build-serve
+// docker-build CLI entry: build | scan | build-serve
+import { redactSecrets } from '../src/redaction.mjs';
 // 只依赖 Node 内置模块；无需 npm install。
 
 
@@ -23,6 +24,12 @@ function usage() {
                           --languages "Node.js + Python" / --python-packages a,b / --system-packages a,b
                           --frontend-deps a,b / --backend-packages a,b
                           --tag/--platform/--port/--base/--start/--install/--compile/--test/--health/--env 覆盖推断
+                          --privacy-strict 在上下文有敏感文件风险时停止；--allow-sensitive 确认告警
+                          --build-timeout <秒> 单次构建时限（默认 3600，最大 86400）
+                          --scan 在运行镜像前调用本地 Trivy（默认关闭）
+  scan <本地镜像标签或 ID>   单独扫描，无需重新构建，不会拉取镜像
+      扫描选项             --scan-scanners vuln,secret  --scan-fail-on none|unknown|low|medium|high|critical
+                          --scan-output <脱敏 JSON>  --scan-sbom <CycloneDX JSON>（含敏感元数据）
   build-serve [--port 4820]  起 Web 界面：填路径/上传压缩包 → 扫描 → 折叠确认 → 构建 → 失败决策/中断
 
 安装成 agent 技能（人执行）: node bin/install-skill.mjs --skill docker-build
@@ -38,6 +45,7 @@ function parseArgs(argv) {
   const takesValue = new Set([
     '--port', '--tag', '--base', '--start', '--compile', '--install', '--test', '--env', '--save', '--health',
     '--service', '--module', '--network', '--build-secret', '--platform', '--env-file', '--runtime-env-file', '--set', '--python-packages', '--system-packages',
+    '--scan-scanners', '--scan-fail-on', '--scan-output', '--scan-sbom', '--build-timeout',
     '--frontend-deps', '--backend-packages', '--languages', '--source', '--path',
   ]);
   const allowEmpty = new Set(['--health', '--env', '--frontend-deps', '--backend-packages', '--python-packages', '--system-packages']);
@@ -52,6 +60,7 @@ function parseArgs(argv) {
     if (item === '--dry-run') { out.options.dryRun = true; continue; }
     if (item === '--skip-smoke') { out.options['skip-smoke'] = true; continue; }
     if (item === '--no-cache') { out.options['no-cache'] = true; continue; }
+    if (['--privacy-strict', '--allow-sensitive', '--scan'].includes(item)) { out.options[item.slice(2)] = true; continue; }
     if (item === '--rm') { out.options.rm = true; continue; }
     if (takesValue.has(item)) {
       const value = inline ?? argv[++i];
@@ -71,8 +80,12 @@ const args = process.argv.slice(2);
 let parsed;
 try {
   parsed = parseArgs(args);
+  if (parsed.positional[0] === 'build-serve' && Object.keys(parsed.options).some((key) => !['port', 'help'].includes(key))) {
+    throw new Error('build-serve 仅接受 --port，请在页面选择构建与检查选项');
+  }
   if (parsed.positional.length > 2) throw new Error('请只提供一个源码路径，含空格时请加引号');
 } catch (error) {
+  error.message = redactSecrets(error.message);
   if (args.includes('--json')) process.stdout.write(JSON.stringify({ ok: false, error: error.message }) + '\n');
   console.error('✗ ' + error.message);
   process.exit(1);
@@ -85,8 +98,21 @@ if (!command || options.help) {
   process.exit(options.help ? 0 : 2);
 }
 
-if (command === 'build') {
+async function execute() {
   try {
+    if (command === 'scan') {
+      const { cmdScan, scanDetail } = await import('../src/imagebuild/scan-cli.mjs');
+      const result = await cmdScan(rest[0], options);
+      if (options.json) console.log(JSON.stringify(result, null, 2));
+      else if (result.cancelled) console.error('已中断扫描');
+      else {
+        console.log(result.imageId, scanDetail(result.scan));
+        for (const item of result.scan.findings || []) console.log(item.severity, item.rule, item.target);
+        if (result.scan.truncated) console.log('仅展示前 100 项。可用 --scan-output 保存完整脱敏结果。');
+      }
+      process.exitCode = result.cancelled ? 130 : result.ok ? 0 : 3;
+      return;
+    }
     const { cmdBuild } = await import('../src/imagebuild/cli.mjs');
     const result = await cmdBuild({ input: rest[0] || options.source || options.path, options, io: { stdin: process.stdin, stdout: process.stdout } });
     // 构建/冒烟/测试任何一步失败都要反映到退出码，方便脚本判断
@@ -94,7 +120,7 @@ if (command === 'build') {
     if (result?.built && !result.report?.ok) process.exit(3);
   } catch (error) {
     if (error?.code === 'NEED_INPUT') process.exit(2);
-    const message = error instanceof Error ? error.message : String(error);
+    const message = redactSecrets(error instanceof Error ? error.message : String(error));
     // --json 契约：错误也要能在 stdout 被解析到；人读信息仍走 stderr
     if (options.json) process.stdout.write(`${JSON.stringify({ ok: false, error: message }, null, 2)}\n`);
     console.error(`✗ ${message}`);
@@ -103,7 +129,8 @@ if (command === 'build') {
   process.exit(0);
 }
 
-if (command === 'build-serve') {
+if (command === 'build' || command === 'scan') await execute();
+else if (command === 'build-serve') {
   try {
     const { startBuildServer } = await import('../src/imagebuild/web.mjs');
     const { url, shutdown } = await startBuildServer({ port: options.port ? Number(options.port) : 4820 });
@@ -122,5 +149,7 @@ if (command === 'build-serve') {
   await new Promise(() => {});
 }
 
-console.error(`未知命令：${command}（支持 build / build-serve；--help 查看用法）`);
-process.exit(2);
+else {
+console.error(`未知命令：${command}（支持 build / scan / build-serve；--help 查看用法）`);
+  process.exit(2);
+}

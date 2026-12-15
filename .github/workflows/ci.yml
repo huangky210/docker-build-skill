@@ -127,6 +127,30 @@ jobs:
           path: acceptance.json
           if-no-files-found: error
 
+  scan-real:
+    name: Local Trivy controls (synthetic images)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Verify Trivy 0.77.0 and run secret controls without a vulnerability DB
+        run: |
+          set -euo pipefail
+          tool=$(mktemp -d "$RUNNER_TEMP/trivy.XXXXXXXX")
+          trap 'rm -rf "$tool"' EXIT
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
+            'https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz' \
+            -o "$tool/trivy.tar.gz"
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $tool/trivy.tar.gz" | sha256sum --check -
+          tar -xzf "$tool/trivy.tar.gz" -C "$tool" trivy
+          PATH="$tool:$PATH" TRIVY_CACHE_DIR="$tool/cache" node tests/ci-scan-real.mjs
+
   portability:
     name: Portability (${{ matrix.os }}, Node 22)
     strategy:
@@ -164,7 +188,9 @@ jobs:
         shell: bash
         run: |
           set +e
-          node --test tests/skill-packaging.test.mjs tests/skill-portability.test.mjs > /tmp/skill-test.log 2>&1
+          node --test tests/skill-packaging.test.mjs tests/skill-portability.test.mjs \
+            tests/image-scan.test.mjs tests/redaction.test.mjs tests/privacy-context.test.mjs \
+            tests/imagebuild-node-runtime.test.mjs > /tmp/skill-test.log 2>&1
           code=$?
           cat /tmp/skill-test.log
           if [ "$code" -ne 0 ]; then

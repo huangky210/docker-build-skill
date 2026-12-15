@@ -225,3 +225,38 @@ test('Web 模块选择和网络、构建配置在重试时保留，凭据不进�
   await wait(retry.jobId, 'done');
   assert.deepEqual(calls, Array(2).fill(['apps/two', 'data-net', ['npmrc']]));
 });
+
+test('Web 严格预检、SSE、最终日志和重试全程保留扫描策略并遮盖凭据', async (t) => {
+  const runs = [];
+  const marker = 'fixture-for-web-mask';
+  const imageId = 'sha256:' + '1'.repeat(64);
+  const { root, api, url, dir, wait } = await fixture(t, async ({ plan, onLog, scanOptions }) => {
+    runs.push([plan.value('healthPath'), scanOptions.scanFailOn]);
+    onLog('Authorization: Bearer ' + marker);
+    onLog('database ' + marker);
+    return { ...fail, imageId, failedAt: 'scan', scan: { status: 'blocked' },
+      nextSteps: ['?token=' + marker], test: { tail: marker } };
+  });
+  const envFile = join(root, 'outside.env');
+  await writeFile(envFile, 'API_KEY=' + marker + '\nAUTH_ENABLED=1\n');
+  await writeFile(join(dir, 'demo.key'), marker);
+  const opts = { path: dir, envFile, scan: true, scanFailOn: 'high', overrides: { healthPath: '/v1/ready' } };
+  const checked = await api('plan', { ...opts, privacyStrict: true });
+  assert.ok(checked.blockers.some((s) => s.includes('--privacy-strict')));
+  assert.equal(checked.plan.sensitiveFiles[0].path, 'demo.key');
+  const blocked = await api('build', { ...opts, privacyStrict: true }, 202);
+  await wait(blocked.jobId, 'need-input');
+  assert.equal(runs.length, 0);
+  await api('build', { ...opts, scanFailOn: 'invalid' }, 400);
+  const { jobId } = await api('build', opts, 202);
+  const job = await wait(jobId, 'failed');
+  const stream = await fetch(url + '/api/jobs/' + jobId + '/events', { signal: AbortSignal.timeout(5000) });
+  const body = await stream.text();
+  assert.ok(!JSON.stringify(job).includes(marker) && !body.includes(marker));
+  assert.match(body, /REDACTED/);
+  assert.equal(job.report.imageId, imageId);
+  assert.equal(job.report.scan.status, 'blocked');
+  const next = await api('jobs/' + jobId + '/decide', { action: 'retry' }, 202);
+  await wait(next.jobId, 'failed');
+  assert.deepEqual(runs, [['/v1/ready', 'high'], ['/v1/ready', 'high']]);
+});

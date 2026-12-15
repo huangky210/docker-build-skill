@@ -36,6 +36,7 @@ test('SKILL.md：frontmatter 完整、references 链接有效、协议关键词�
 
   const links = [...text.matchAll(/\]\(([^)]+\.md)\)/g)].map((m) => m[1]);
   assert.ok(links.length >= 2, 'SKILL 应链接 references');
+  assert.ok(links.includes('references/privacy.md'), '需链接隐私与镜像扫描说明');
   for (const link of links) assert.ok(existsSync(path.join(SKILL_DIR, link)), `SKILL 链接失效：${link}`);
 
   // 协议与最近能力关键词
@@ -48,7 +49,7 @@ test('SKILL.md：frontmatter 完整、references 链接有效、协议关键词�
   assert.match(text, /什么时候不要用这个技能/);
 });
 
-test('审计：装到四宿主后 41/41 全绿；改坏一份已装内容会被发现；--json 可解析', async () => {
+test('审计装到四宿主后 44/44 通过，能识别已安装副本的改动并返回 JSON', async () => {
   const home = await makeHome();
   try {
     const install = await run([INSTALLER, '--skill', 'docker-build'], { env: { HOME: home } });
@@ -58,11 +59,13 @@ test('审计：装到四宿主后 41/41 全绿；改坏一份已装内容会被�
     }
     const audit = await run([AUDIT], { env: { HOME: home } });
     assert.equal(audit.code, 0, audit.out);
-    assert.match(audit.out, /通过 41\/41，缺口 0 项/);
+    assert.match(audit.out, /通过 44\/44，缺口 0 项/);
 
     const json = JSON.parse((await run([AUDIT, '--json'], { env: { HOME: home } })).stdout);
     assert.equal(json.gaps.length, 0);
-    assert.equal(json.passed, 41);
+    assert.equal(json.passed, 44);
+    assert.equal(new Set(json.items.map(({ id }) => id)).size, 44);
+    assert.deepEqual(json.items.filter(({ group }) => group === '隐私与镜像扫描').map(({ id }) => id), ['V1', 'V2', 'V3']);
 
     // 审计有牙齿：某宿主装的内容被改 → I1 失败并退出 1
     const target = path.join(home, '.claude', 'skills', 'docker-build', 'SKILL.md');
@@ -78,10 +81,39 @@ test('审计：装到四宿主后 41/41 全绿；改坏一份已装内容会被�
   }
 });
 
+test('审计能识别隐私说明缺失、导出权限放宽和扫描路径断开', async (t) => {
+  const home = await makeHome();
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const cwd = path.join(home, 'toolchain');
+  await mkdir(cwd);
+  for (const name of ['scripts/audit-skill.mjs', 'skills/docker-build', 'bin', 'docs', 'web-build', 'src', 'README.md', 'LICENSE',
+    'tests/skill-packaging.test.mjs', 'tests/acceptance/README.md']) {
+    await cp(path.join(ROOT, name), path.join(cwd, name), { recursive: true });
+  }
+  const env = { HOME: home, USERPROFILE: home };
+  const install = await run(['bin/install-skill.mjs', '--skill', 'docker-build'], { cwd, env });
+  assert.equal(install.code, 0, install.out);
+  const audit = () => run(['scripts/audit-skill.mjs', '--json'], { cwd, env });
+  const checks = ({ stdout }) => JSON.parse(stdout).gaps.map(({ id }) => id).filter((id) => id.startsWith('V'));
+  assert.deepEqual(checks(await audit()), []);
+  for (const [name, pattern, replacement] of [
+    ['skills/docker-build/references/privacy.md', /--privacy-strict/g, 'removed'],
+    ['src/imagebuild/cli.mjs', /0o600/g, '0o644'],
+    ['bin/toolchain.mjs', /await cmdScan\(/g, 'await disabled('],
+  ]) {
+    const file = path.join(cwd, name);
+    await writeFile(file, (await readFile(file, 'utf8')).replace(pattern, replacement));
+  }
+  const broken = await audit();
+  assert.equal(broken.code, 1, broken.stderr);
+  assert.deepEqual(checks(broken), ['V1', 'V2', 'V3']);
+});
+
 test('CLI 帮助与退出码：--help 退出 0、无命令/未知命令退出 2', async () => {
   const help = await run([CLI, '--help']);
   assert.equal(help.code, 0, help.out);
-  for (const word of ['自动打镜像（docker-build）', 'build <目录|压缩包>', 'build-serve', '--set', '--rm', '--runtime-env-file', '--languages']) {
+  for (const word of ['自动打镜像（docker-build）', 'build <目录|压缩包>', 'build-serve', '--set', '--rm', '--runtime-env-file', '--languages',
+    '--privacy-strict', 'scan <', '--scan-scanners', '--scan-fail-on', '--scan-output', '--scan-sbom']) {
     assert.ok(help.out.includes(word), `帮助缺：${word}`);
   }
   assert.equal((await run([CLI])).code, 2, '无命令应退出 2');

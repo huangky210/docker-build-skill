@@ -10,6 +10,7 @@
 | 跨平台启动器模板 | `bin/tc-launcher.mjs` | 安装后生成 `<技能目录>/bin/tc`（Node，macOS/Linux）与 `bin/tc.cmd`（Windows） |
 | 安装器 | `bin/install-skill.mjs` | 把技能装到 `~/.claude/skills`、`~/.codex/skills`、`~/.gemini/skills`、`~/.agents/skills`；支持 `--host`、`--remove`（`--skill docker-build` 兼容写法） |
 | CLI | `bin/toolchain.mjs` → `src/imagebuild/cli.mjs` | `tc build`（交互式/非交互式）、`tc build-serve`（Web） |
+| 构建隐私与按需扫描 | `src/redaction.mjs`、`src/imagebuild/{privacy,preflight,image-scan,scan-cli}.mjs` | [隐私隔离、分享检查及 Trivy 参数](../skills/docker-build/references/privacy.md) |
 | 扫描/规划/构建 | `src/imagebuild/{analyze,scan,plan,dockerfile,build,cli,web}.mjs` | 项目盘点 → 计划 → Dockerfile → 构建 → 冒烟 → 测试 |
 | 技术栈模板 | `src/imagebuild/{templates,java,compiled,interpreted,python,dockerfile}.mjs` | 识别入口、选择工具链、生成构建步骤与运行命令 |
 | 审计与测试 | `scripts/audit-skill.mjs`、`tests/imagebuild*.test.mjs`、`tests/build-web.test.mjs`、`tests/skill-packaging.test.mjs`、`tests/skill-portability.test.mjs` | 交付前自检 |
@@ -148,7 +149,7 @@ tc build ./repo --service api --platform linux/arm64 --health /health \
 
 运行 `npm test` 检查回归，运行 `npm run test:images:all` 执行[真实镜像验收](../tests/acceptance/README.md)。离线或 Docker 不可用时，不能用扫描通过代替实际镜像验收。隔离安装审计只核对目录、启动器和协议，不代表已在四款客户端中逐一触发。
 
-全量计划包含 30 个场景。六例集成验收覆盖独立 PostgreSQL 和 MySQL、带认证的 npm 和 PyPI、Maven 聚合模块及 npm workspaces。核心 10 例覆盖基础模板、多服务、自有 Dockerfile 与预期测试失败，4 个变体验证 pnpm、Yarn、Flask 和混合依赖。扩展 6 例使用无 Dockerfile 的代码，分别验证纯 javac、Maven、Ruby、PHP、Rust 和 .NET。另有 4 例框架服务覆盖 Gradle、Spring Boot Web、Rails API 和 Rack。可从仓库根目录单独执行扩展组或框架组。
+全量计划包含 34 个场景。四例隐私验收包括逐层排查合成凭据、失败日志脱敏、模拟扫描通过和阻断。CI 另用固定版本 Trivy 检查合成密钥和 SBOM。六例集成验收覆盖独立 PostgreSQL 和 MySQL、带认证的 npm 和 PyPI、Maven 聚合模块及 npm workspaces。核心 10 例覆盖基础模板、多服务、自有 Dockerfile 与预期测试失败，4 个变体验证 pnpm、Yarn、Flask 和混合依赖。扩展 6 例使用无 Dockerfile 的代码，分别验证纯 javac、Maven、Ruby、PHP、Rust 和 .NET。另有 4 例框架服务覆盖 Gradle、Spring Boot Web、Rails API 和 Rack。可从仓库根目录单独执行扩展组或框架组。
 
 ```sh
 TC_REPORT=extended.json node tests/acceptance/run.mjs --extended

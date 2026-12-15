@@ -34,7 +34,7 @@ async function api(path, options = {}) {
 // ---------------------------------------------------------------- 扫描
 function setBusy(value) {
   busy = value;
-  for (const selector of ['#source', '#scan', '#upload', '#service', '#module', '#plan-list', '#env-file', '#network', '#build-secret', '#revert', '#build']) {
+  for (const selector of ['#source', '#scan', '#upload', '#service', '#module', '#plan-list', '#env-file', '#network', '#build-secret', '#privacy', '#image-scan', '#revert', '#build']) {
     $(selector).disabled = value;
   }
   $('#decide-actions').querySelectorAll('button').forEach((button) => { button.disabled = value; });
@@ -367,7 +367,10 @@ async function build() {
   }
   if ($('#build').disabled) return;
   const config = $('#build-secret').value.trim();
-  const body = { path: source, service: plan.service, module: plan.module, overrides, envFile: $('#env-file').value.trim(),
+  const policy = $('#image-scan').value;
+  const body = { privacyStrict: $('#privacy').value === 'strict', scan: Boolean(policy),
+    scanScanners: policy === 'secret' ? 'secret' : 'vuln,secret', scanFailOn: policy === 'secret' ? 'unknown' : policy,
+    path: source, service: plan.service, module: plan.module, overrides, envFile: $('#env-file').value.trim(),
     network: $('#network').value.trim() || undefined, buildSecrets: config ? [config] : [] };
   await submit('/api/build', body);
 }
@@ -480,6 +483,7 @@ function renderReport(report, status) {
     options.push({ action: 'retry-health', label: '改健康路径重试', prompt: `健康路径（候选 ${candidates.join('、') || '无'}，留空使用 TCP 探活）` });
     options.push({ action: 'skip-smoke', label: '跳过探活继续' });
   }
+  if (report.failedAt === 'scan') options.push({ action: 'retry', label: '按原策略重试' });
   if (['build', 'smoke', 'test'].includes(report.failedAt)) {
     options.push({ action: 'retry', label: '重试（保持参数）' });
     options.push({ action: 'retry-no-cache', label: '无缓存重试' });

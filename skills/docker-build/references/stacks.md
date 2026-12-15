@@ -151,3 +151,9 @@ tc build ./api --yes --build-secret pipconf=/secure/pip.conf
 | `gradle-properties` | `/root/.gradle/gradle.properties` | Gradle 编译与打包 |
 
 自动模板假定默认基础镜像和用户。额外的测试容器不会挂载构建密钥，Java 测试若要重新下载私有依赖，须事先在受控构建阶段准备依赖缓存。自动上下文排除 `.npmrc`、`.netrc`、`.pypirc`、`pip.conf`、`pip.ini`、`.m2`、`.gradle` 等本地配置与缓存。检查项目根的 gradle.properties、镜像层和依赖工具生成的文件，禁止在里面留存凭据。
+
+## Node 混合运行时
+
+独立 Node 服务无 Dockerfile 时，若 `start` 明显启动开发服务器而 `serve` 指向已存在的独立服务脚本，优先后者。服务只监听回环地址时，按扫描提示通过外部环境文件配置监听地址。不要将业务密钥写入命令。
+
+对 `vendor` 或 `tools` 下的 Python 工具，如果本地 `setup:*` 脚本明确安装唯一匹配的清单并管理 venv，则改由项目脚本安装，保留项目的平台适配。其他目录的清单单独处理。项目依赖 Playwright 且明确指定安装 Chromium 时，使用已安装的 CLI 及 Debian 系统依赖。仅开发依赖不触发浏览器安装。明确的 `--python-packages` 和 `--compile` 分别覆盖受管 Python 和浏览器步骤。自定义基础镜像时核对包管理器、系统库和 Node 版本。

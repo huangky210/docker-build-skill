@@ -82,3 +82,9 @@
 - 数据库连接失败时，先用测试账号核对网络名、数据库服务别名、容器端口和数据库就绪状态。同一 Docker 网络中用服务别名，容器里的 localhost 指向自身。导出回载后仍需重新提供运行配置。
 - 私有依赖下载失败时，检查 BuildKit、外部文件的只读权限、配置标识、scope 和依赖源。不要把令牌打印到日志。验证匿名访问被拒、带配置可以下载，再核对导出层。临时凭据轮换后加 `--no-cache`。
 - 模块缺包时，在含根 POM 或 workspaces 的目录重新扫描，核对 `modules`，用 `--module` 保留上游依赖。独立目录用 `--service`。验证目标端口、服务响应和真实测试断言。
+
+## 隐私与镜像扫描
+
+- `--privacy-strict` 阻断时看 `sensitiveFiles` 和 `blockers`，优先移出凭据或修正忽略规则。严格预检覆盖项目自带 Dockerfile。
+- `failedAt=scan` 时区分 `scan.status=blocked` 与 `error`。前者需修复命中项或由用户决定策略。后者检查 Trivy、Docker、漏洞库和产物目录。可对已有 ID 执行 `tc scan`，不必先重建。不要自动关闭扫描。
+- `--build-timeout` 仅控制单次 Docker 构建。项目脚本提供独立 Python 环境时核对脚本和目标架构，缺少匹配发行包时先确认包版本、基础镜像与平台。

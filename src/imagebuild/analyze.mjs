@@ -415,6 +415,8 @@ function parseMakefileNames(text) {
 /** 源码级信号：端口、健康路径、环境变量（跨语言）。 */
 async function scanSignals(root, sourceFiles) {
   const signals = { ports: [], health: [], envNames: new Set(), envFiles: [], envPort: null, scanned: 0, truncated: false };
+  const tools = new Set();
+  const loopback = new Set();
   const TEXT_EXT = /\.(mjs|cjs|js|jsx|ts|tsx|py|go|java|kt|rb|ru|php|rs|cs|fs|vb|sh|bash)$/i;
   const textFiles = sourceFiles.filter((file) => TEXT_EXT.test(file));
   const pick = textFiles.slice(0, MAX_SOURCE_SCAN);
@@ -426,6 +428,11 @@ async function scanSignals(root, sourceFiles) {
     const text = await readFile(file, 'utf8').catch(() => '');
     if (!text) continue;
     const rel = relative(root, file);
+    // 仅记录有限的工具名与监听变量名。不要把脚本内容或环境变量值放进报告。
+    for (const m of text.matchAll(/\b(?:run|spawn|execFile)(?:Sync)?\(\s*['"](zip|unzip|pdftoppm|pdfinfo)['"]/g)) tools.add(m[1]);
+    if (/\bwhich\(\s*['"](?:pdftoppm|pdfinfo)['"]/.test(text)) tools.add('pdftoppm');
+    if (/\b(?:fonts-noto-cjk|Noto (?:Sans|Serif) CJK)\b/i.test(text)) tools.add('fonts-noto-cjk');
+    for (const m of text.matchAll(/\bhost\s*:\s*process\.env\.((?:[A-Z_][A-Z_0-9]*_)?HOST)\s*(?:\|\||\?\?)\s*['"](?:127\.0\.0\.1|localhost)['"]/gi)) loopback.add(m[1]);
     // 端口：PORT || N、PORT = N、.listen(N)、port: N、--port N
     const portMatch = /(?:PORT\s*(?:\|\||=)\s*|\.listen\(\s*|port\s*[:=]\s*|--port\s+)(\d{2,5})\b/.exec(text)
       || /(?:InetSocketAddress\(\s*(?:["'][^"'\n]+["']\s*,\s*)?|TcpListener::bind\(\s*["'][^"'\n]+:|\.Run\(\s*"https?:\/\/[^"\n]+:)(\d{2,5})\b/.exec(text);
@@ -470,9 +477,53 @@ async function scanSignals(root, sourceFiles) {
     if (port && !signals.envPort) signals.envPort = { value: Number(port[1]), source: `.env 的 PORT（${name}）`, file: name };
   }
   signals.envFiles = envFiles;
+  signals.tools = [...tools];
+  signals.loopback = [...loopback];
   const ignore = new Set(['NODE_ENV', 'PATH', 'HOME', 'PWD', 'PORT', 'HOST', 'TZ', 'DEBUG', 'CI', 'PYTHONUNBUFFERED']);
   signals.envNames = [...signals.envNames].filter((name) => !ignore.has(name)).sort();
   return signals;
+}
+
+// 只分析盘点过的普通文件。既不执行 package.json 命令，也不沿脚本参数读取任意路径。
+async function nodeRuntimeHints(root, pkg, inventoryResult) {
+  const files = new Set(inventoryResult.files);
+  const scripts = pkg.scripts || {};
+  const localScript = /^node\s+(?:\.\/)?((?:[\w-]+\/)*[\w.-]+\.[cm]?js)$/;
+  const scriptBody = async (command) => {
+    const local = localScript.exec(command || '');
+    if (!local) return String(command || '');
+    const file = path.join(root, local[1]);
+    return files.has(file) ? readFile(file, 'utf8').catch(() => '') : '';
+  };
+  const dev = /(?:--watch(?:-path)?\b|\bnodemon\b|\bvite(?:\/bin\/vite\.js)?(?:\s|$|['"])|\b(?:next|nuxt|tsx)\s+(?:dev|watch)\b|\b(?:npm run|pnpm|yarn)\s+dev\b)/;
+  // Only switch away from start if the alternate entry exists. Avoid
+  // treating comments or a missing preview script as evidence of a dev server.
+  const serveEntry = /^(?:node|tsx|ts-node)\s+(?:--tsconfig\s+[\w./-]+\s+)?(?:\.\/)?((?:[\w-]+\/)*[\w.-]+\.[cm]?[jt]s)(?:\s|$)/.exec(scripts.serve || '');
+  const code = (body) => body.replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, '');
+  const serve = Boolean(scripts.start && serveEntry && files.has(path.join(root, serveEntry[1])) &&
+    dev.test(code(await scriptBody(scripts.start))) && !dev.test(scripts.serve) &&
+    !dev.test(code(await readFile(path.join(root, serveEntry[1]), 'utf8').catch(() => ''))));
+  const python = [];
+  let chromium = false;
+  const setup = Object.entries(scripts).filter(([name]) => /^setup:[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(name));
+  for (const [name, command] of setup.slice(0, 32)) {
+    const body = await scriptBody(command);
+    if (pkg.dependencies?.playwright && /^setup:(?:browser|playwright|chromium)$/.test(name)) {
+      const direct = /^(?:npx\s+)?playwright\s+install\s+(?:--with-deps\s+)?chromium\s*$/;
+      const wrapper = /playwright\/cli\.js['"][^\n]{0,120}['"]install['"][^\n]{0,80}['"]chromium['"]/;
+      if (direct.test(command) || (localScript.test(command) && wrapper.test(body) && !/\b(?:firefox|webkit)\b/.test(body))) chromium = true;
+    }
+    // 只委托明确管理某个子目录的 venv 脚本。根清单及其他工具继续独立处理。
+    if (!localScript.test(command) || !/\bpython3?\b/.test(body) || !/\bvenv\b/.test(body) || !/\bpip\b/.test(body) ||
+        !/\binstall\b/.test(body) || !body.includes('requirements.txt')) continue;
+    const dirs = new Set(Array.from(body.matchAll(/['"](?:\.\/)?((?:vendor|tools)\/[\w.-]+)(?:\/requirements\.txt)?['"]/g), (m) => m[1]));
+    const matches = inventoryResult.manifests.filter(({ file }) => path.posix.basename(file) === 'requirements.txt' && dirs.has(path.posix.dirname(file)));
+    if (matches.length !== 1) continue;
+    const manifest = matches[0].file;
+    const tool = path.posix.basename(path.posix.dirname(manifest));
+    if ([tool, 'python', 'venv'].includes(name.slice(6))) python.push({ name, manifest });
+  }
+  return { serve, chromium, python: python.filter((p) => python.filter((q) => q.manifest === p.manifest).length === 1) };
 }
 
 // ---------------------------------------------------------------- 生态与依赖
@@ -493,6 +544,7 @@ async function detectEcosystems(root, inventoryResult) {
         const pkg = JSON.parse(text);
         packages = [...Object.keys(pkg.dependencies || {}), ...Object.keys(pkg.devDependencies || {})];
         if (manifest.file === 'package.json') {
+          eco.runtime = await nodeRuntimeHints(root, pkg, inventoryResult);
           const deps = { ...pkg.dependencies, ...pkg.devDependencies, ...pkg.optionalDependencies };
           eco.needsSource = Boolean(pkg.workspaces)
             || ['binding.gyp', '.npmrc'].some((name) => inventoryResult.files.includes(path.join(root, name)))
@@ -744,7 +796,7 @@ export async function analyzeProject(sourceDir, options = {}) {
     files: { total: files.length, byKind, byLanguage, skipped: Object.fromEntries(skipped) },
     ecosystems,
     dependencies: {
-      node: { needsSource: Boolean(nodeEco?.needsSource) },
+      node: { needsSource: Boolean(nodeEco?.needsSource), runtime: nodeEco?.runtime },
       go: { needsSource: Boolean(ecosystems.find((eco) => eco.id === 'go')?.needsSource) },
       python: { packages: [...new Set(python.packages)], manifests: python.manifests.map((m) => m.file), needsSource: Boolean(python.needsSource) },
       frontend: { packages: nodeSplit.frontend, source: nodeSplit.frontend.length ? 'package.json 依赖（前端包/构建工具）' : '' },
@@ -767,7 +819,8 @@ export async function analyzeProject(sourceDir, options = {}) {
     procfile,
     makefiles,
     commands,
-    signals: { ports, health, envNames: envNamesList, envFiles: signals.envFiles, scanned: signals.scanned, truncated: signals.truncated },
+    signals: { ports, health, envNames: envNamesList, envFiles: signals.envFiles, scanned: signals.scanned, truncated: signals.truncated,
+      tools: signals.tools, loopback: signals.loopback },
     coverage,
   };
 }

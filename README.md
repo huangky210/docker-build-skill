@@ -115,11 +115,25 @@ $TC build ./my-service --yes --json --set stackLabel="Node.js + Python" \
     --set pythonPackages=fastapi,uvicorn --set systemPackages=curl,jq
 ```
 
-- 退出码 `0` 表示请求执行成功，`2` 表示未确认执行、未选服务或缺必填项（`NEED_INPUT`），`3` 表示构建、冒烟、测试、导出或清理失败，`1` 表示参数或环境异常，`130` 表示中断。
+- 退出码 `0` 表示请求执行成功，`2` 表示未确认执行、未选服务或缺必填项（`NEED_INPUT`），`3` 表示构建、镜像扫描、冒烟、测试、导出或清理失败，`1` 表示参数或环境异常，`130` 表示中断。
 - 运行时配置建议放在源码目录外。临时上下文排除显式指定的 env 文件和各层 `.env`、`*.env`、`.env.*`，包括同名模式的模板。其它名称的独立副本仍需自行排除。冒烟容器端口仅发布到 `127.0.0.1`。
 - `--save` 在目标目录暂存 tar，Docker 导出成功且文件非空后计算 `export.sha256`，再替换目标文件。失败时 `failedAt=export`，保留本地镜像。若同时指定 `--rm`，仅导出成功后移除标签，清理失败返回 `failedAt=cleanup`。通过 `export` 与 `cleanup` 分别核对结果。
 - 常用参数：`--base --start --port --health --platform --tag`（关键字段）、`--install --compile --test --env`、`--languages --frontend-deps --backend-packages --python-packages --system-packages`、`--save f.tar`、`--rm`、`--skip-smoke`、`--no-cache`。
 - 详细字段/JSON 契约/失败重跑表见 [skills/docker-build/SKILL.md](skills/docker-build/SKILL.md) 与 [references/failure-playbook.md](skills/docker-build/references/failure-playbook.md)。
+
+### 自动构建与隐私检查
+
+自动生成 Node 模板时，工具会核实开发入口和可用的生产服务入口，识别项目脚本管理的 Python 虚拟环境及 Chromium 安装步骤。计划会提示将运行的安装脚本、浏览器依赖和本机监听地址。手工覆盖仍优先。大型依赖可用 `--build-timeout 7200` 调整每次构建时限，默认 3600 秒。
+
+```sh
+node bin/toolchain.mjs build ./my-service --privacy-strict --dry-run --json
+node bin/toolchain.mjs build ./my-service --privacy-strict --yes --tag svc:1.0 --scan --scan-fail-on high
+node bin/toolchain.mjs scan svc:1.0 --scan-scanners secret --scan-fail-on unknown --json
+```
+
+- 默认预检文件名，自动模板过滤高风险凭据。检查 `sensitiveFiles` 和 `blockers`。严格模式会拦截仍可能打入镜像的敏感文件，自带 Dockerfile 也会预检。
+- 镜像扫描默认关闭，需另装本地 Trivy。默认检查漏洞和密钥、仅报告发现。设置 `--scan-fail-on` 后，命中阈值或扫描失败会在启动、导出和清理前停止。单独执行 `tc scan` 只读取已有本地镜像。
+- `--scan-output` 输出脱敏 JSON，`--scan-sbom` 输出 CycloneDX。两者在构建时须写到源码外。POSIX 下这两类文件及导出 tar 使用 `0600`。见[隐私矩阵、扫描边界与分享清单](skills/docker-build/references/privacy.md)。
 
 ### 4）Web 界面（可选，本机）
 
@@ -175,9 +189,10 @@ node scripts/audit-skill.mjs
 
 - `npm test` 运行回归套件。Docker 不可用时部分用例会跳过。审计会检查本机的安装内容，使用隔离目录的做法见[交付说明](docs/DOCKER-BUILD-SKILL.md)。
 - `test:images` 和 `test:images:all` 强制使用真实 Docker，逐个验证容器测试、导出、删除标签、回载、镜像 ID、架构和业务接口。另有一例故意让 Go 测试失败，确认不会交付。详见[验收说明](tests/acceptance/README.md)。
-- 全量验收包含 30 个场景，含核心 10 例、扩展 6 例、变体 4 例、框架 4 例及外部依赖和多模块 6 例。`--extended` 用没有 Dockerfile 的样例验证五种新增模板。Java 分别走纯 `javac` 和 Maven，其余四例为 Ruby、PHP、Rust 和 .NET。
+- 全量验收包含 34 个场景，含核心 10 例、扩展 6 例、变体 4 例、框架 4 例、外部依赖和多模块 6 例及隐私检查 4 例。`--extended` 用没有 Dockerfile 的样例验证五种新增模板。Java 分别走纯 `javac` 和 Maven，其余四例为 Ruby、PHP、Rust 和 .NET。
 - `npm run test:images:frameworks` 从源码构建 Gradle、Spring Boot Web、Rails API 和 Rack 服务。四个项目都没有 Dockerfile，安装、编译和启动命令由模板推断。验收要求 Java 运行 JUnit，Ruby 执行路由或控制器断言。
 - `npm run test:images:integrations` 验证 PostgreSQL、MySQL、私有 npm、私有 PyPI、Maven 多模块和 npm workspaces。六个样例均无 Dockerfile，使用临时服务和一次性凭据。
+- `node tests/acceptance/run.mjs --privacy` 验证镜像层、运行时日志和两种模拟扫描结果。CI 的 `scan-real` 另用校验过的 Trivy 0.77.0 对合成镜像实测密钥命中与放行，不归档原始扫描文件。
 - GitHub Actions 在 Ubuntu 上运行回归和审计。推送到 `main`、`ci/verify-docker-*` 或手动触发时，在原生 `linux/amd64` 和 `linux/arm64` 上分别执行全量验收。PR 在两个架构运行核心 10 例。结果见运行摘要、Annotations 及 `docker-acceptance-amd64`、`docker-acceptance-arm64` 归档。Ubuntu、macOS、Windows 另跑安装和可移植性测试。
 
 ## 仓库结构
@@ -200,7 +215,7 @@ LICENSE                  MIT 许可证
 - 九种模板按常见项目布局推断。多个主类、复杂工作区、动态构建配置或非标准发布目录可能需要 `--compile` 和 `--start`。项目需要额外运行文件、特殊系统库或生产级服务器时，可提供自有 Dockerfile。
 - 跨发行版系统包只翻译常见包名（apt↔apk），其余写入 Dockerfile 注释；小众包请换同族 `--base` 或自带 Dockerfile。
 - 不支持 compose/K8s 多服务编排；测试步骤不等同完整 CI；Web 为单机工具（无鉴权、任务表在内存、上传 2 小时过期）。
-- 扫描是静态启发式（不执行代码）；未解析项会在 `coverage`/`notes` 里列出，可覆盖项以计划返回的效果标记为准。
+- 源码预览采用静态启发式分析（不执行代码）；未解析项会在 `coverage`/`notes` 里列出，可覆盖项以计划返回的效果标记为准。
 - `--env-file` 是兼容别名：Node 20+ 会先校验该路径，建议统一用 `--runtime-env-file`。
 - 完整清单见 [docs/DOCKER-BUILD-SKILL.md](docs/DOCKER-BUILD-SKILL.md) 第 7 节。
 

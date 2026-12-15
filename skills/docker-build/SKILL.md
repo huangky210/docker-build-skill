@@ -1,6 +1,6 @@
 ---
 name: docker-build
-description: 用户需要从代码目录或压缩包构建 Docker 镜像、检查构建条件、排查镜像构建与冒烟失败或导出镜像 tar 时使用。先扫描并确认关键参数，再构建、冒烟、按需测试。支持中断与重试。仅评估时止于扫描，不执行部署。
+description: 用户需要从代码目录或压缩包构建 Docker 镜像、检查构建条件、排查镜像构建与冒烟失败、导出镜像 tar 或用 Trivy 检查本地镜像的漏洞和密钥时使用。先扫描并确认关键参数，再构建、冒烟、按需测试。支持中断与重试。仅评估时止于扫描，不执行部署。
 allowed-tools: Read Bash Glob Grep Write Edit
 ---
 
@@ -54,6 +54,9 @@ tc build ./repo --service services/api --dry-run --json
 - Gradle 项目要核对运行时类路径，Spring Boot 要核对可执行 jar 与 `SERVER_PORT`。Rails 与 Rack 可能同时存在 `config.ru`，检测到 Rails 应用时优先使用 Rails 入口。
 - 核对 Java 主类和构建工具、Cargo 二进制入口、.NET 目标框架与程序集，以及 Ruby、PHP 的包管理器和服务入口。入口不唯一或产物位置不确定时，按[各栈构建规则](references/stacks.md)补齐 `--compile` 和 `--start`，再检查计划。PHP 内置服务器仅用于开发验证。
 
+- 预检查看 `sensitiveFiles`、`notes` 和 `blockers`。敏感交付先用 `--privacy-strict --dry-run --json`。构建前核对未排除项，勿自行压制警告。详见[隐私隔离与分享前检查](references/privacy.md)。
+- Node 混合项目核对自动选择的生产入口、受管 Python 虚拟环境和 Playwright 浏览器步骤。确认脚本可信并检查监听地址。慢速依赖可用 `--build-timeout 7200` 调整单次构建时限。
+
 ### 3. 构建、冒烟和测试
 
 ```sh
@@ -68,6 +71,8 @@ tc build ./repo --service services/api --yes --json \
 - 私有依赖用 `--build-secret npmrc=/外部目录/配置` 或对应包管理器的标识。先核对可信源码、包安装脚本、镜像和依赖源。只索取文件路径，不收集令牌原文。凭据只在构建步骤挂载，私有源认证复验加 `--no-cache`。详见[模块、网络和凭据](references/stacks.md#模块网络和凭据)。
 
 仅索取运行时变量名和文件路径，优先将文件放在源码目录外。`--runtime-env-file` 仅注入冒烟和测试容器。兼容别名 `--env-file` 可能与 Node 参数冲突。临时上下文会过滤指定文件、同一文件的链接、`.env`、`*.env` 和 `.env.*`，包含同模式样例。另存的副本仍需排除。检查日志并遮盖敏感内容。
+
+需要漏洞或密钥检查时用本机 Trivy，构建命令加 `--scan`。已有镜像直接用 `tc scan demo:local --json`。默认只报告发现，按用户要求用 `--scan-fail-on high` 等阈值阻断。检查所有密钥命中可用 `--scan-scanners secret --scan-fail-on unknown`。核对实际扫描类型、工具错误、结果数量与阈值。未执行的扫描不得写成通过。
 
 ### 4. 依据证据汇报
 
@@ -94,4 +99,4 @@ tc build ./repo --service services/api --yes --json \
 
 ## 什么时候不要用这个技能
 
-用户只要求编写应用、编排多个容器、部署、推送、修改仓库凭据或扫描漏洞时，应使用对应工具。本技能止于单镜像的本地构建、验证和按需交付。不要自动推送镜像、替换线上容器或运行来源不明的代码。
+用户只要求编写应用、编排多个容器、部署、推送、修改仓库凭据或审计远程仓库时，应使用对应工具。本技能止于单镜像的本地构建、验证和按需交付。不要自动推送镜像、替换线上容器或运行来源不明的代码。

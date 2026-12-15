@@ -135,3 +135,22 @@ for (const changedAt of [1, 2, 3]) {
     assert.deepEqual(await readdir(dir), ['image.tar']);
   });
 }
+
+test('预览提示源码内 tar，禁止覆盖现有代码、运行时凭据或将扫描结果混入源码', async (t) => {
+  const { dir, file } = await fixture(t);
+  const src = path.join(dir, 'index.html');
+  await writeFile(src, 'fixture');
+  const cli = fileURLToPath(new URL('../bin/toolchain.mjs', import.meta.url));
+  const preview = (...args) => {
+    const result = spawnSync(process.execPath, [cli, 'build', dir, '--json', '--dry-run', ...args], { encoding: 'utf8' });
+    return JSON.parse(result.stdout);
+  };
+  assert.ok(preview('--save', file).notes.some((s) => s.includes('tar')));
+  assert.match(preview('--save', src).error, /覆盖/);
+  assert.match(preview('--scan', '--scan-output', file).error, /源码/);
+  assert.match(preview('--scan-fail-on', 'high').error, /--scan/);
+  assert.match(preview('--build-timeout', '0').error, /--build-timeout/);
+  await writeFile(file, 'API_KEY=fixture');
+  assert.match(preview('--runtime-env-file', file, '--save', file).error, /覆盖/);
+  assert.equal(await readFile(src, 'utf8'), 'fixture');
+});

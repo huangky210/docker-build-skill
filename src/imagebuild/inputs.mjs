@@ -1,5 +1,6 @@
 // Only pass config files to BuildKit. Never turn their contents into a build
 // argument, a Dockerfile instruction, a command-line value or a plan field.
+import { redactSecrets } from '../redaction.mjs';
 import path from 'node:path';
 import { access, constants, realpath, stat, readFile } from 'node:fs/promises';
 
@@ -61,7 +62,7 @@ export function secretRun(instruction, ids) {
 // Runtime errors and failing tests may echo a DSN or just its password.
 // Process the supplied env file only for an actual run, never during scanning.
 export async function runtimeRedactor(file) {
-  if (!file) return (text) => text;
+  if (!file) return redactSecrets;
   if (!(await stat(file).catch(() => null))?.isFile()) throw new Error('env 文件不存在或不是文件');
   const values = new Set();
   for (const line of (await readFile(file, 'utf8')).split(/\r?\n/)) {
@@ -77,9 +78,10 @@ export async function runtimeRedactor(file) {
     }
     for (const match of value.matchAll(/(?:^|[;?&])\s*(?:password|pwd)\s*=\s*([^;&]+)/gi)) values.add(match[1]);
   }
+  for (const value of [...values]) values.add(encodeURIComponent(value));
   const ordered = [...values].filter(Boolean).sort((a, b) => b.length - a.length);
   return (text) => {
     for (const value of ordered) text = text.replaceAll(value, '[REDACTED]');
-    return text;
+    return redactSecrets(text);
   };
 }

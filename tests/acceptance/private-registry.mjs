@@ -8,13 +8,13 @@ import * as zlib from 'node:zlib';
 
 function clean(data, needles) {
   for (const secret of needles) {
-    assert.ok(!data.includes(secret), 'Private registry credential leaked');
+    assert.ok(!data.includes(secret), 'Synthetic credential leaked into saved image');
   }
 }
 
 // Checking only the running container would miss files deleted in later layers.
 // Docker save supports both uncompressed layer.tar and compressed OCI blobs.
-async function checkLayers({ archive, dir, exec, needles }) {
+export async function checkLayers({ archive, dir, exec, needles }) {
   const overlap = Math.max(...needles.map((n) => n.length)) - 1;
   const manifest = await exec('tar', ['-xOf', archive, 'manifest.json']);
   clean(manifest, needles);

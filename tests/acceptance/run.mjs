@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import { integrations, integrationProof } from './integrations.mjs';
+import { privacy } from './privacy.mjs';
 import { core, variants } from './fixtures.mjs';
 import { extended } from './extended.mjs';
 import { frameworks, frameworkProof } from './frameworks.mjs';
@@ -23,11 +24,12 @@ async function exec(command, args, timeout = 180000) {
 const docker = (...args) => exec('docker', args);
 const startedAt = new Date().toISOString();
 const platform = process.env.TC_TEST_PLATFORM || await docker('version','--format','{{.Server.Os}}/{{.Server.Arch}}');
-const all = { ...core, ...extended, ...variants, ...frameworks, ...integrations };
+const all = { ...core, ...extended, ...variants, ...frameworks, ...integrations, ...privacy };
 const requested = process.argv.slice(2);
 const groups = {
   '--all': Object.keys(all),
   '--integrations': Object.keys(integrations),
+  '--privacy': Object.keys(privacy),
   '--extended': Object.keys(extended),
   '--variants': Object.keys(variants),
   '--frameworks': Object.keys(frameworks),
@@ -38,15 +40,17 @@ const names = requested.length
 for (const name of names) if (!Object.hasOwn(all,name)) throw new Error('Unknown acceptance case: ' + name);
 const engine = await docker('version','--format','{{.Server.Version}}');
 const trace = [];
-async function runCli(args, code = 0) {
+async function runCli(args, code = 0, fixture) {
   try {
-    const { stdout } = await invoke(process.execPath, [cli, ...args], { maxBuffer: 8 * 1024 * 1024, timeout: 900000 });
+    const { stdout, stderr } = await invoke(process.execPath, [cli, ...args], { maxBuffer: 8 * 1024 * 1024, timeout: 900000, env: fixture?.env });
+    fixture?.checkOutput?.(stdout + stderr);
     assert.equal(code, 0, 'expected failure');
     return JSON.parse(stdout);
   } catch (error) {
+    fixture?.checkOutput?.(String(error.stdout) + error.stderr);
     if (code && error.code === code) return JSON.parse(error.stdout);
     // The command can include local paths. Keep fixture credentials out of failures.
-    if (args.includes('--build-secret') || args.includes('--runtime-env-file')) {
+    if (fixture?.checkOutput || args.includes('--build-secret') || args.includes('--runtime-env-file')) {
       let phase;
       try { phase = JSON.parse(error.stdout).failedAt; } catch {}
       throw new Error('Integration CLI exited ' + error.code + ' during ' + (phase || 'input validation'));
@@ -81,7 +85,7 @@ async function verify(name, data) {
     const common = ['build',source,'--json','--tag',tag,'--platform',platform,...args];
     external = await data.setup?.({ dir, id, src, docker, platform, exec, runCli, common });
     common.push(...(external?.args || []));
-    const plan = await runCli([...common,'--dry-run']);
+    const plan = await runCli([...common,'--dry-run'], 0, external);
     if (args.includes('--module')) {
       assert.equal(plan.module, args[args.indexOf('--module') + 1]);
       assert.ok(plan.modules.length > 1 && plan.modules.includes(plan.module));
@@ -105,26 +109,35 @@ async function verify(name, data) {
     assert.equal(plan.hasDockerfile,Boolean(files[(data.archive ? 'api/' : '')+'Dockerfile']));
     assert.equal(plan.items.find((i) => i.key === 'port').value,port);
     assert.equal(plan.items.find((i) => i.key === 'healthPath').value,health);
-    const result = await runCli([...common,'--yes','--save',archive,'--rm'], negative ? 3 : 0);
-    assert.equal(result.smoke?.ok,true);
-    assert.equal(result.smoke.target,health);
-    assert.match(result.smoke.detail,/HTTP 200/);
+    const result = await runCli([...common,'--yes','--save',archive,'--rm'], negative || data.blockScan ? 3 : 0, external);
+    if (Object.hasOwn(privacy, name)) await external.verify({ result, plan, archive });
     const stage = !plan.hasDockerfile && ['go','java','dotnet','rust'].includes(plan.stack) ? 'build' : 'runtime';
     assert.equal(plan.testStage, stage);
-    assert.equal(result.test?.stage, stage);
     if (!plan.hasDockerfile) assert.match(result.dockerfile, /^FROM /m);
     const dockerfileSha256 = result.dockerfile && createHash('sha256').update(result.dockerfile).digest('hex');
     const startCommand = plan.items.find((item) => item.key === 'startCommand').value;
-    const proof = frameworkProof(name, startCommand, result.test.command, result.test.tail);
-    const record = { name, platform, ...(proof && { startCommand, proof }), baseImage: plan.items.find((item) => item.key === 'baseImage').value,
+    const record = { name, platform, baseImage: plan.items.find((item) => item.key === 'baseImage').value,
       stack: plan.stack, generated: Boolean(result.dockerfile), dockerfileSha256, languages: plan.languages, dockerfile: plan.hasDockerfile, service: plan.service,
-      imageId: result.imageId, sizeBytes: result.sizeBytes, port, health, smoke: result.smoke.detail,
-      testStage: result.test.stage, command: result.test.command, testExit: result.test.code,
-      testOutput: result.test.tail.trim().slice(-400) };
-    if (negative) {
-      assert.equal(result.failedAt,'test');
+      imageId: result.imageId, sizeBytes: result.sizeBytes, port, health };
+    if (Object.hasOwn(privacy, name)) record.proof = data.proof;
+    if (data.blockScan) {
+      assert.ok(!result.smoke && !result.test && !result.export && !result.cleanup);
+      Object.assign(record, { smoke: 'skipped', testStage: 'skipped', testExit: null });
+    } else {
+      assert.equal(result.smoke?.ok,true);
+      assert.equal(result.smoke.target,health);
+      assert.match(result.smoke.detail,/HTTP 200/);
+      assert.equal(result.test?.stage, stage);
+      const proof = frameworkProof(name, startCommand, result.test.command, result.test.tail);
+      Object.assign(record, { smoke: result.smoke.detail, testStage: result.test.stage, testExit: result.test.code });
+      if (proof) Object.assign(record, { startCommand, proof });
+      if (!Object.hasOwn(privacy, name)) record.command = result.test.command;
+      if (!process.env.GITHUB_ACTIONS && !Object.hasOwn(privacy, name)) record.testOutput = result.test.tail.trim().slice(-400);
+    }
+    if (negative || data.blockScan) {
+      assert.equal(result.failedAt, data.blockScan ? 'scan' : 'test');
       assert.equal(result.ok,false);
-      assert.ok(result.test.code > 0 && result.test.tail.includes(negative));
+      if (negative) assert.ok(result.test.code > 0 && result.test.tail.includes(negative));
       await assert.rejects(stat(archive), { code: 'ENOENT' });
       assert.equal(await docker('image','inspect','--format','{{.Id}}',tag), result.imageId);
       return { ...record, expectedFailure: result.failedAt, exported: false, preservedTag: true, elapsedMs: Date.now() - start };
@@ -133,7 +146,10 @@ async function verify(name, data) {
     assert.ok(result.ok && result.export.ok && result.cleanup.ok);
     assert.equal(result.export.sizeBytes,(await stat(archive)).size);
     const hash = createHash('sha256');
-    for await (const chunk of createReadStream(archive)) hash.update(chunk);
+    for await (const chunk of createReadStream(archive)) {
+      external?.checkArchive?.(chunk);
+      hash.update(chunk);
+    }
     const sha256 = hash.digest('hex');
     assert.equal(result.export.sha256,sha256);
     await assert.rejects(docker('image','inspect',tag), /No such (image|object)|not found/i);
@@ -165,7 +181,7 @@ async function verify(name, data) {
   } finally {
     try {
       try { if (launched) await docker('rm','-f',id); }
-      finally { await external?.cleanup(); }
+      finally { await external?.cleanup?.(); }
     } finally {
       try {
         if (await docker('image','ls','--quiet','--filter','reference='+tag)) await docker('image','rm',tag);
@@ -179,8 +195,14 @@ for (const name of new Set(names)) {
     trace.push({ ok: true, ...result });
     console.log('PASS',name, result.smoke, result.testStage, result.expectedFailure ? 'negative control' : 'save/load + HTTP 200');
   } catch (error) {
-    trace.push({ ok: false, name, error: error.message });
-    console.error('FAIL',name,error.message);
+    // Do not include assertion values or a child process's raw error in CI.
+    const location = error.stack?.match(/(?:privacy|run|private-registry)\.mjs:\d+:\d+/)?.[0];
+    const safeExit = /^Integration CLI exited (?:\d+|ERR_ASSERTION) during (?:input validation|build|scan|smoke|test|export|cleanup)$/.test(error.message);
+    const message = Object.hasOwn(privacy, name) && !safeExit
+      ? 'Privacy assertion failed at ' + (location || 'fixture setup') : error.message;
+    const artifactError = process.env.GITHUB_ACTIONS && !safeExit ? 'Verification failed at ' + (location || 'fixture') : message;
+    trace.push({ ok: false, name, error: artifactError });
+    console.error('FAIL',name,message);
     process.exitCode = 1;
   }
   if (process.env.TC_REPORT) {

@@ -4,13 +4,16 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
-import { mkdtemp, rename, rm, stat } from 'node:fs/promises';
+import { chmod, mkdtemp, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { docker } from '../runtime.mjs';
 import { prepareSource, scanSource } from './scan.mjs';
 import { buildPlan, validatePlan, renderPlan, FIELDS } from './plan.mjs';
-import { buildInputs } from './inputs.mjs';
-import { buildImage, renderReport, abortBuild } from './build.mjs';
+import { redactSecrets, redactPayload } from '../redaction.mjs';
+import { requestedScan } from './scan-cli.mjs';
+import { applyPrivacy } from './preflight.mjs';
+import { buildInputs, runtimeRedactor } from './inputs.mjs';
+import { buildImage, renderReport, abortBuild, buildTimeout } from './build.mjs';
 
 const C = {
   dim: (t) => `\u001b[2m${t}\u001b[0m`,
@@ -33,7 +36,7 @@ function displayValue(item) {
 }
 
 async function promptValue(rl, text) {
-  return (await rl.question(text, { signal: rl.cancelSignal })).trim();
+  return (await rl.question(rl.redact(text), { signal: rl.cancelSignal })).trim();
 }
 
 /** 问单个字段：回车保留当前值；健康检查可输候选编号；健康检查空值表示 TCP 探活。 */
@@ -147,6 +150,7 @@ export async function finishDelivery(report, options, runDocker = docker) {
       await runDocker(['save', '-o', staged, report.tag], { signal, timeoutMs: 3600_000 });
       const info = await stat(staged);
       if (!info.isFile() || !info.size) throw new Error('导出文件为空或类型错误');
+      if (process.platform !== 'win32') await chmod(staged, 0o600);
       const hash = createHash('sha256');
       for await (const chunk of createReadStream(staged, { signal })) hash.update(chunk);
       const sha256 = hash.digest('hex');
@@ -192,14 +196,15 @@ export async function finishDelivery(report, options, runDocker = docker) {
  * @param {object} args.io 注入的 io（测试用）
  */
 export async function cmdBuild({ input, options = {}, io = {} }) {
+  let redact = redactSecrets;
   const out = io.stdout || process.stdout;
   // --json 时 stdout 必须只有 JSON（给 agent/脚本解析），人读信息走 stderr
   // CLI 可能立即退出。等待管道写完，避免大型计划被截成无效的 JSON。
   const writeJson = (value) => new Promise((resolve, reject) => {
-    out.write(JSON.stringify(value, null, 2) + '\n', (error) => error ? reject(error) : resolve());
+    out.write(JSON.stringify(redactPayload(value, redact), null, 2) + '\n', (error) => error ? reject(error) : resolve());
   });
   const human = options.json ? (io.stderr || process.stderr) : out;
-  const write = (text = '') => human.write(`${text}\n`);
+  const write = (text = '') => human.write(`${redact(text)}\n`);
   const color = Boolean(out.isTTY);
   const paint = (fn, text) => (color ? fn(text) : text);
   const log = (message) => write(`  ${paint(C.dim, message)}`);
@@ -224,6 +229,7 @@ export async function cmdBuild({ input, options = {}, io = {} }) {
   function terminal() {
     const input = createInterface({ input: io.stdin || process.stdin, output: out });
     input.cancelSignal = signal;
+    input.redact = (text) => redact(text);
     input.on('SIGINT', onSignal);
     return input;
   }
@@ -238,6 +244,11 @@ export async function cmdBuild({ input, options = {}, io = {} }) {
     signal.throwIfAborted();
     write(paint(C.bold, '扫描源码'));
     const dryRun = Boolean(options.dryRun || options['dry-run']);
+    const privacyStrict = Boolean(options['privacy-strict']);
+    const allowSensitive = Boolean(options['allow-sensitive']);
+    const timeout = buildTimeout(options['build-timeout']);
+    let envFile = options['runtime-env-file'] || options['env-file'] || options.envFile || null;
+    if (!dryRun) redact = await runtimeRedactor(envFile);
     let scan = await scanSource(source.dir, { service: options.service, module: options.module });
     if (interactive && !dryRun && scan.needsService) {
       rl = terminal();
@@ -269,17 +280,27 @@ export async function cmdBuild({ input, options = {}, io = {} }) {
       sourceLabel: source.archive || source.dir,
     });
 
+    let inputs, scanOptions, privacyBlockers;
+    const prepare = async () => {
+      inputs = await buildInputs(plan, options.network, options['build-secret']);
+      const reserved = [envFile, options.save, source.archive, ...inputs.secrets.map((entry) => entry.file)];
+      scanOptions = await requestedScan(options, source.dir, reserved);
+      privacyBlockers = await applyPrivacy(plan, { ...inputs, envFile, signal, privacyStrict, allowSensitive,
+        save: options.save, archive: source.archive });
+      if (scanOptions) plan.notes.push('将使用本地 Trivy 扫描，漏洞库可能联网更新。报告和 SBOM 含敏感元数据。');
+    };
+    await prepare();
     write('');
     write(paint(C.bold, '打镜像需要这些信息'));
     write(renderPlan(plan, { color }));
 
     // ③ 确认
-    let inputs = await buildInputs(plan, options.network, options['build-secret']);
     if (inputs.network) write('冒烟与测试网络：' + inputs.network);
     if (inputs.secrets.length) write('临时挂载构建配置：' + inputs.secrets.map((s) => s.id).join('、'));
     const choices = { services: plan.services, service: plan.service, needsService: plan.needsService,
       module: plan.module, modules: plan.modules, network: inputs.network, buildSecrets: inputs.secrets.map((s) => s.id) };
-    const blockers = validatePlan(plan);
+    const blockers = [...validatePlan(plan), ...privacyBlockers];
+    for (const reason of privacyBlockers) write(paint(C.red, reason));
     if (dryRun) {
       const invalid = validatePlan(plan, { allowMissing: true });
       if (invalid.length) throw new Error(invalid.join('、'));
@@ -307,7 +328,9 @@ export async function cmdBuild({ input, options = {}, io = {} }) {
           toConfirm: plan.items.filter((item) => item.status === 'confirm').map((item) => item.key),
           missing: plan.items.filter((item) => item.status === 'missing').map((item) => item.key),
           healthCandidates: plan.healthCandidates || [],
-          notes: plan.notes,
+          notes: plan.notes, sensitiveFiles: plan.sensitiveFiles, privacyStrict, buildTimeout: timeout,
+          scan: scanOptions ? { scanners: scanOptions.scanScanners ?? 'vuln,secret', failOn: scanOptions.scanFailOn ?? 'none',
+            output: Boolean(scanOptions.scanOutput), sbom: Boolean(scanOptions.scanSbom) } : null,
           ignoredOverrides: plan.ignoredOverrides || [],
           coverage: plan.coverage || null,
           stackRoot: plan.stackRoot || '',
@@ -327,14 +350,14 @@ export async function cmdBuild({ input, options = {}, io = {} }) {
         await writeJson({
           ok: false,
           error: 'NEED_INPUT', ...choices,
-          blockers: errors,
+          blockers: errors, sensitiveFiles: plan.sensitiveFiles,
           missing: plan.items.filter((item) => item.status === 'missing').map((item) => item.key),
           toConfirm: plan.items.filter((item) => item.status === 'confirm').map((item) => item.key),
         });
       }
     };
     if (!interactive && !options.yes && !blockers.length) blockers.push('非交互构建必须确认。先用 --dry-run 扫描，确认后传 --yes');
-    if (plan.needsService || (blockers.length && !interactive)) {
+    if (plan.needsService || privacyBlockers.length || (blockers.length && !interactive)) {
       await needInput(blockers);
       throw Object.assign(new Error('还有必填项没确定'), { code: 'NEED_INPUT' });
     }
@@ -360,17 +383,17 @@ export async function cmdBuild({ input, options = {}, io = {} }) {
         rl.close();
         rl = null;
         const { service, module, network, 'build-secret': secrets, 'runtime-env-file': env,
-          'env-file': alias, envFile: previousEnv, source: original, path: originalPath, ...reset } = options;
+          'env-file': alias, 'allow-sensitive': priorApproval, envFile: previousEnv, source: original, path: originalPath, ...reset } = options;
         reset.set = (reset.set || []).filter((pair) => !/^\s*source\s*=/.test(pair));
         detach();
         return cmdBuild({ input: answers.source.trim(), options: reset, io });
       } else {
         Object.assign(overrides, merged);
         plan = buildPlan({ scan, overrides, sourceLabel: source.archive || source.dir });
-        inputs = await buildInputs(plan, options.network, options['build-secret']);
+        await prepare();
       }
     }
-    const remaining = validatePlan(plan);
+    const remaining = [...validatePlan(plan), ...privacyBlockers];
     if (remaining.length) {
       await needInput(remaining);
       throw Object.assign(new Error('还有必填项没确定'), { code: 'NEED_INPUT' });
@@ -380,17 +403,16 @@ export async function cmdBuild({ input, options = {}, io = {} }) {
     write('');
     write(paint(C.bold, `开始构建 → ${plan.value('tag')}`));
 
-    // 运行时 env 文件：--runtime-env-file 是不撞 Node 自带选项的规范写法；
-    // --env-file 保留兼容（注意：Node 22 会先校验该参数，文件不存在时在进入本程序前就会报错）
-    let envFile = options['runtime-env-file'] || options['env-file'] || options.envFile || null;
-    if (envFile) {
-      const info = await stat(envFile).catch(() => null);
-      if (!info?.isFile()) throw new Error(`env 文件不存在或不是文件：${envFile}`);
-    }
-
     // 重试仅改变用户明确选择的选项，保留之前的 env、健康路径和构建参数。
-    const settings = { skipSmoke: Boolean(options['skip-smoke']), noCache: Boolean(options['no-cache']) };
-    const execute = (changes = {}) => {
+    const settings = { scanOptions, privacyStrict, allowSensitive, timeout, skipSmoke: Boolean(options['skip-smoke']), noCache: Boolean(options['no-cache']) };
+    const execute = async (changes = {}) => {
+      if (changes.envFile) {
+        envFile = changes.envFile;
+        redact = await runtimeRedactor(envFile);
+        await prepare();
+        if (privacyBlockers.length) throw new Error(privacyBlockers.join('、'));
+        settings.scanOptions = scanOptions;
+      }
       Object.assign(settings, changes);
       return buildImage({ plan, onLog: log, envFile, signal, ...inputs, ...settings });
     };
@@ -414,6 +436,11 @@ export async function cmdBuild({ input, options = {}, io = {} }) {
         write(paint(C.amber, `构建没通过：卡在「${failedAt}」`));
         if (hasMissingEnv) write(`  → 服务需要运行环境变量：${report.missingEnv.join('、')}（准备 KEY=VALUE 的 env 文件，不要打进镜像）`);
         const choice = await promptValue(rl, `  ${menu}  > `);
+        if (failedAt === 'scan') {
+          if (choice !== '1') break;
+          report = await execute();
+          continue;
+        }
         if (failedAt === 'test') break;
         if (choice === '3') break;
 
@@ -433,10 +460,9 @@ export async function cmdBuild({ input, options = {}, io = {} }) {
             if (!file) continue;
             const info = await stat(file).catch(() => null);
             if (!info?.isFile()) { write(paint(C.red, `✗ 找不到 env 文件：${file}`)); continue; }
-            envFile = file;
             write('');
             write(paint(C.bold, '带环境变量重试（构建有缓存，会很快）'));
-            report = await execute();
+            report = await execute({ envFile: file });
             continue;
           }
           if (!hasMissingEnv && choice === '1') {
@@ -486,6 +512,7 @@ export async function cmdBuild({ input, options = {}, io = {} }) {
         failedAt: report.failedAt || null,
         image: report.tag, ...choices,
         stack: plan.stack, testStage: plan.testStage, port: report.port, ignoredOverrides: plan.ignoredOverrides,
+        scan: report.scan, sensitiveFiles: report.sensitiveFiles,
         totalMs: report.totalMs, buildMs: report.buildMs, notes: report.notes,
         export: report.export,
         cleanup: report.cleanup,
@@ -508,7 +535,7 @@ export async function cmdBuild({ input, options = {}, io = {} }) {
 
     return { plan, report, built: true };
   } catch (error) {
-    if (!signal.aborted) throw error;
+    if (!signal.aborted) { error.message = redact(error.message); throw error; }
     await stopping;
     if (options.json) await writeJson({ ok: false, cancelled: true, failedAt: 'cancelled' });
     return { cancelled: true, built: false };

@@ -9,10 +9,11 @@ node tests/acceptance/run.mjs --extended
 node tests/acceptance/run.mjs --variants
 npm run test:images:frameworks
 npm run test:images:integrations
+node tests/acceptance/run.mjs --privacy
 TC_REPORT=acceptance.json npm run test:images:all
 ```
 
-默认采用 Docker 服务端架构。确实具备目标平台运行能力时，可用 `TC_TEST_PLATFORM=linux/amd64` 或 `TC_TEST_PLATFORM=linux/arm64` 指定平台。`TC_REPORT` 每完成一例写入一次，包含生成标记、自动 Dockerfile 的 SHA-256、镜像 ID、大小、测试阶段、退出码、测试输出尾部、tar 摘要和恢复后的 HTTP 结果。
+默认采用 Docker 服务端架构。确实具备目标平台运行能力时，可用 `TC_TEST_PLATFORM=linux/amd64` 或 `TC_TEST_PLATFORM=linux/arm64` 指定平台。`TC_REPORT` 每完成一例写入一次，包含生成标记、自动 Dockerfile 的 SHA-256、镜像 ID、大小、测试阶段、退出码、本地测试输出尾部（GitHub Actions 不归档原始日志）、tar 摘要和恢复后的 HTTP 结果。
 
 | 场景 | 需要验证的行为 |
 | --- | --- |
@@ -34,7 +35,15 @@ TC_REPORT=acceptance.json npm run test:images:all
 | `rails` | 启动 Rails 7.2 API 服务，验证路由、控制器响应头与正文 |
 | `rack` | 由 rackup 加载 config.ru，验证健康、业务及 404 响应 |
 
-框架组禁止自带 Dockerfile 及覆盖镜像、安装、编译和启动命令。Java 样例仅传入端口，Ruby 样例另传测试命令。除了容器退出码，报告还校验框架对应的断言输出并记录在 `proof` 中。四例均需能连接依赖源，包括 Maven Central、RubyGems 和 Alpine 包仓库。全量运行共 30 例，含 1 个预期失败控制。
+框架组禁止自带 Dockerfile 及覆盖镜像、安装、编译和启动命令。Java 样例仅传入端口，Ruby 样例另传测试命令。除了容器退出码，报告还校验框架对应的断言输出并记录在 `proof` 中。四例均需能连接依赖源，包括 Maven Central、RubyGems 和 Alpine 包仓库。全量运行共 34 例，其中 31 例交付成功，2 例在容器测试阶段按预期失败，1 例在扫描阶段按预期阻断。
+
+### 四个隐私与扫描样例
+
+这组验收在 Linux 和 macOS 上运行，复用 Node 样例的真实镜像构建。测试使用随机合成值，不需要提供任何账号或 API key。验收记录只保留固定的验证说明和构建结果，不收录这四例的原始测试输出、扫描文件或 SBOM。
+
+- `privacy-context` 在源码放入云凭据、SSH 密钥、证书库、包仓库配置和环境变量文件。项目单独忽略 `app.pem`，其余使用生成模板的默认过滤。严格模式下核对预检、容器文件、导出 tar 的权限、镜像配置及全部解压镜像层。
+- `privacy-runtime` 在测试容器内故意打印 DSN、解码后的密码、访问令牌、Bearer 头和查询参数，随后以 23 退出。核对 CLI 两个输出流、JSON 中的遮盖标记、`failedAt=test`、未导出和标签保留。
+- `scan-mock` 和 `scan-block` 分别在本次 CLI 子进程中注入模拟 Trivy，返回同一条 HIGH 级别的密钥命中。前者设置 CRITICAL 阈值，检查脱敏报告、CycloneDX 文件与 0600 权限并验证回载。后者设置 HIGH 阈值，检查 `failedAt=scan`，确认未启动、未测试、未导出且保留标签。这两例只验证扫描协议和交付策略，不能证明真实扫描器的检出率。
 
 ### 六个集成样例
 

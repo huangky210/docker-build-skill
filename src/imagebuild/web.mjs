@@ -11,7 +11,10 @@ import { fileURLToPath } from 'node:url';
 import { exists } from '../lib/fs.mjs';
 import { prepareSource, scanSource } from './scan.mjs';
 import { buildPlan, validatePlan, PLATFORMS, FIELDS } from './plan.mjs';
-import { buildInputs, runtimeNetwork } from './inputs.mjs';
+import { applyPrivacy } from './preflight.mjs';
+import { redactSecrets, redactPayload } from '../redaction.mjs';
+import { validateScanOptions } from './image-scan.mjs';
+import { buildInputs, runtimeNetwork, runtimeRedactor } from './inputs.mjs';
 import { buildImage, abortBuild } from './build.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -107,7 +110,7 @@ function planPayload(plan) {
     toConfirm: plan.items.filter((item) => item.status === 'confirm').map((item) => item.key),
     missing: plan.items.filter((item) => item.status === 'missing').map((item) => item.key),
     healthCandidates: plan.healthCandidates || [],
-    notes: plan.notes,
+    notes: plan.notes, sensitiveFiles: plan.sensitiveFiles,
     ignoredOverrides: plan.ignoredOverrides || [],
     coverage: plan.coverage || null,
     stackRoot: plan.stackRoot || '',
@@ -136,7 +139,7 @@ function reportPayload(report) {
     imageId: report.imageId || null,
     sizeBytes: report.sizeBytes || null,
     platform: report.platform,
-    steps: report.steps,
+    steps: report.steps, scan: report.scan, notes: report.notes, sensitiveFiles: report.sensitiveFiles,
     smoke: report.smoke || null,
     smokeSkipped: Boolean(report.smokeSkipped),
     test: report.test || null,
@@ -149,7 +152,8 @@ function reportPayload(report) {
 }
 
 function pushLog(job, line) {
-  job.lines.push(String(line));
+  line = (job.redact || redactSecrets)(String(line));
+  job.lines.push(line);
   if (job.lines.length > 2000) job.lines.splice(0, job.lines.length - 2000);
   for (const res of job.listeners) res.write(`data: ${JSON.stringify({ line: String(line) })}\n\n`);
 }
@@ -157,7 +161,8 @@ function pushLog(job, line) {
 function finish(job, status, report) {
   job.status = status;
   job.finishedAt = Date.now();
-  job.report = report ? reportPayload(report) : null;
+  job.report = report ? redactPayload(reportPayload(report), job.redact) : null;
+  delete job.redact;
   for (const res of job.listeners) {
     res.write(`data: ${JSON.stringify({ done: true, status, report: job.report })}\n\n`);
     res.end();
@@ -172,13 +177,18 @@ async function runJob(job, build) {
   let status = 'failed';
   const noteCleanup = (error) => pushLog(job, `临时文件清理失败：${error.message}`);
   try {
+    job.redact = await runtimeRedactor(envFile);
     prepared = await prepareSource(sourcePath, { signal });
     signal.throwIfAborted();
     const scan = await scanSource(prepared.dir, { service, module });
     signal.throwIfAborted();
     const plan = buildPlan({ scan, overrides, sourceLabel: prepared.archive || sourcePath });
-    job.plan = planPayload(plan);
-    const blockers = validatePlan(plan);
+    const { privacyStrict, scanOptions } = job.options;
+    const inputs = await buildInputs(plan, job.options.network, job.options.buildSecrets);
+    const issues = await applyPrivacy(plan, { ...inputs, envFile, signal, privacyStrict });
+    job.retry = { service: plan.service, module: plan.module, healthPath: plan.value('healthPath') };
+    job.plan = redactPayload(planPayload(plan), job.redact);
+    const blockers = [...validatePlan(plan), ...issues];
     if (blockers.length) {
       status = 'need-input';
       report = { ok: false, failedAt: 'plan', steps: [], nextSteps: blockers };
@@ -187,10 +197,9 @@ async function runJob(job, build) {
       if (plan.ignoredOverrides?.length) pushLog(job, `以下修改不会生效：${plan.ignoredOverrides.join('、')}`);
       if (noCache) pushLog(job, '无缓存构建（--no-cache）');
       pushLog(job, `开始构建 → ${plan.value('tag')}（${plan.value('platform')}）`);
-      const inputs = await buildInputs(plan, job.options.network, job.options.buildSecrets);
       if (inputs.network) pushLog(job, '冒烟与测试网络：' + inputs.network);
       if (inputs.secrets.length) pushLog(job, '临时挂载构建配置：' + inputs.secrets.map((s) => s.id).join('、'));
-      report = await build({ plan, ...inputs, envFile, skipSmoke, noCache, signal, onLog: (line) => pushLog(job, line) });
+      report = await build({ plan, ...inputs, privacyStrict, scanOptions, envFile, skipSmoke, noCache, signal, onLog: (line) => pushLog(job, line) });
       status = report.ok ? 'done' : 'failed';
     }
   } catch (error) {
@@ -263,7 +272,7 @@ function sourceOptions(body) {
 
 function json(res, status, payload) {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-  res.end(JSON.stringify(payload));
+  res.end(JSON.stringify(redactPayload(payload)));
 }
 
 async function readBody(req) {
@@ -333,12 +342,14 @@ export function createBuildServer({ build = buildImage, abort = abortBuild } = {
 
       // 扫描只读，服务切换时丢弃上一份计划的人工覆盖。
       if (req.method === 'POST' && url.pathname === '/api/plan') {
-        const { path: sourcePath, service, module, overrides } = sourceOptions(await readBody(req));
+        const body = await readBody(req);
+        const { path: sourcePath, service, module, overrides } = sourceOptions(body);
         const prepared = await prepareSource(sourcePath);
         try {
           const scan = await scanSource(prepared.dir, { service, module });
           const plan = buildPlan({ scan, overrides, sourceLabel: prepared.archive || sourcePath });
-          return json(res, 200, { ok: true, plan: planPayload(plan), blockers: validatePlan(plan) });
+          const issues = await applyPrivacy(plan, { privacyStrict: body.privacyStrict === true });
+          return json(res, 200, { ok: true, plan: planPayload(plan), blockers: [...validatePlan(plan), ...issues] });
         } finally {
           await prepared.cleanup();
         }
@@ -348,7 +359,14 @@ export function createBuildServer({ build = buildImage, abort = abortBuild } = {
         const body = await readBody(req);
         const options = sourceOptions(body);
         if (options.overrides.platform && !PLATFORMS.includes(options.overrides.platform)) return json(res, 400, { error: `平台只能是 ${PLATFORMS.join(' / ')}` });
+        // The web client cannot request arbitrary local output paths.
+        const scanOptions = body.scan === true ? { scanScanners: body.scanScanners, scanFailOn: body.scanFailOn } : null;
+        if (scanOptions) {
+          try { await validateScanOptions(scanOptions); }
+          catch (error) { return json(res, 400, { error: error.message }); }
+        }
         return await enqueue(owner, build, res, {
+          privacyStrict: body.privacyStrict === true, scanOptions,
           ...options, network: runtimeNetwork(body.network), buildSecrets: body.buildSecrets, envFile: String(body.envFile || '').trim() || null,
           skipSmoke: body.skipSmoke === true, noCache: body.noCache === true,
         });
@@ -396,10 +414,9 @@ export function createBuildServer({ build = buildImage, abort = abortBuild } = {
           }
           // 从上次实际提交的参数重建，避免推断依赖变成人工清单。
           const options = { ...job.options, overrides: { ...job.options.overrides } };
-          if (job.plan?.service) options.service = job.plan.service;
-          if (job.plan?.module) options.module = job.plan.module;
-          const health = job.plan?.items.find((item) => item.key === 'healthPath');
-          if (health) options.overrides.healthPath = health.value ?? '';
+          if (job.retry?.service) options.service = job.retry.service;
+          if (job.retry?.module) options.module = job.retry.module;
+          if (job.retry) options.overrides.healthPath = job.retry.healthPath ?? '';
           if (decision === 'retry-health') {
             if (typeof body.healthPath !== 'string') return json(res, 400, { error: '请提供健康路径，留空表示 TCP' });
             options.overrides.healthPath = body.healthPath.trim();

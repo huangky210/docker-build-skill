@@ -2,6 +2,8 @@
 // 全程只读用户源码（复制到临时上下文），不往用户目录写任何东西。
 import path from 'node:path';
 import { runtimeNetwork, runtimeRedactor } from './inputs.mjs';
+import { scanDetail, scanImage } from './image-scan.mjs';
+import { redactPayload } from '../redaction.mjs';
 import net from 'node:net';
 import { runCommand as run } from '../runtime.mjs';
 import { randomUUID } from 'node:crypto';
@@ -131,7 +133,13 @@ export async function buildImage(options) {
   options.signal?.addEventListener('abort', cancel, { once: true });
   active.controller = controller;
   try {
-    return await executeBuild({ ...options, signal: controller.signal });
+    const redact = await runtimeRedactor(options.envFile);
+    try {
+      return await executeBuild({ ...options, redact, signal: controller.signal });
+    } catch (error) {
+      if (!controller.signal.aborted) error.message = redact(error.message);
+      throw error;
+    }
   } finally {
     options.signal?.removeEventListener('abort', cancel);
     active.controller = null;
@@ -139,9 +147,21 @@ export async function buildImage(options) {
   }
 }
 
-async function executeBuild({ plan, onLog = () => {}, envFile = null, network = null, secrets = [], skipSmoke = false, noCache = false, signal }) {
-  const TRANSIENT = /failed to do request|unexpected EOF|i\/o timeout|TLS handshake timeout|connection reset|429 Too Many Requests|502 Bad Gateway|503 Service Unavailable/i;
-  const redact = await runtimeRedactor(envFile);
+// Installer retries can leave transient messages above a deterministic final error.
+export function shouldRetryBuild(tail) {
+  const permanent = /no matching distribution found|could not find a version that satisfies|no matching version found|unsupported platform|not compatible with your version|npm (?:ERR!|error) code (?:EUSAGE|ETARGET|EBADPLATFORM|ERESOLVE)|failed to parse dockerfile/i;
+  const transient = /failed to do request|unexpected EOF|i\/o timeout|TLS handshake timeout|connection reset|429 Too Many Requests|502 Bad Gateway|503 Service Unavailable/i;
+  return transient.test(tail) && !permanent.test(tail);
+}
+
+export function buildTimeout(value = 3600) {
+  if (!/^[1-9]\d{0,4}$/.test(String(value)) || Number(value) > 86400) throw new Error('--build-timeout 需要 1 到 86400 之间的整数秒');
+  return Number(value);
+}
+
+async function executeBuild({ plan, onLog = () => {}, envFile = null, network = null, secrets = [],
+  skipSmoke = false, noCache = false, signal, redact, scanOptions, privacyStrict, allowSensitive, timeout }) {
+  const seconds = buildTimeout(timeout);
   const runtimeArgs = [];
   if (runtimeNetwork(network)) runtimeArgs.push('--network', network);
   if (envFile) runtimeArgs.push('--env-file', envFile);
@@ -150,15 +170,14 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, network = 
     signal.throwIfAborted();
     let child;
     try {
-      const result = await run({ command: 'docker', args, timeoutMs, onChild: (value) => {
+      const result = await run({ command: 'docker', args, timeoutMs, redact: ['run', 'build'].includes(args[0]) ? redact : undefined, onChild: (value) => {
         child = value;
         active.child = value;
       } });
       signal.throwIfAborted();
       // Installers can echo credentials on failure. Keep their raw output out
       // of the CLI, SSE log and report, even for the second build target.
-      if (args[0] === 'build') result.transient = TRANSIENT.test(result.tail || '');
-      if (args[0] === 'run' && args.includes('--env-file')) result.tail = redact(result.tail || '');
+      if (args[0] === 'build') result.transient = !result.killed && shouldRetryBuild(result.tail || '');
       if (secrets.length && args[0] === 'build') {
         result.tail = result.code === 0 ? '' : '私有依赖构建失败，已隐藏构建日志。请核对 BuildKit、仓库连接、凭据权限和依赖版本。';
       }
@@ -167,7 +186,7 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, network = 
       if (active.child === child) active.child = null;
     }
   };
-  const log = (message) => onLog(message);
+  const log = (message) => onLog(redact(message));
   const tag = String(plan.value('tag'));
   const port = Number(plan.value('port'));
   const healthPath = plan.value('healthPath');
@@ -186,11 +205,12 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, network = 
   } else {
     dockerfileText = renderDockerfile(plan, { lockfiles: await detectLockfiles(buildRoot), secretIds: secrets.map((s) => s.id) });
     log(`源码里没有 Dockerfile，按扫描结果生成一个${plan.stackRoot ? `（构建子目录 ${plan.stackRoot}）` : ''}`);
-    report.dockerfile = dockerfileText;
+    report.dockerfile = redact(dockerfileText);
   }
   signal.throwIfAborted();
-  const staged = await stageContext({ sourceDir: buildRoot, dockerfileText, envFile, secretFiles: secrets.map((s) => s.file), excludeDirs: plan.excludeDirs });
-  report.notes = [...(plan.notes || []), ...(staged.notes || [])];
+  const staged = await stageContext({ sourceDir: buildRoot, dockerfileText, envFile, secretFiles: secrets.map((s) => s.file), excludeDirs: plan.excludeDirs, privacyStrict, allowSensitive, signal });
+  report.notes = [...new Set([...(plan.notes || []), ...(staged.notes || [])])];
+  report.sensitiveFiles = staged.sensitiveFiles ?? plan.sensitiveFiles ?? [];
   for (const note of staged.notes || []) log(note);
   step('准备上下文', 'ok', plan.hasDockerfile ? '沿用源码里的 Dockerfile' : '自动生成 Dockerfile');
 
@@ -200,19 +220,19 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, network = 
     log(`docker build → ${tag}（${platform}）`);
     const buildStarted = Date.now();
     const buildArgs = ['build', '--platform', platform, ...secretArgs, ...(noCache ? ['--no-cache'] : []), '-f', staged.dockerfilePath, '-t', tag, staged.context];
-    let buildResult = await checkedRun(buildArgs, 3600_000);
+    let buildResult = await checkedRun(buildArgs, seconds * 1000);
     // 拉基础镜像偶发网络抖动（registry EOF / timeout / 429）：自动重试一次，避免一次抖动就整轮失败
     if (buildResult.code !== 0 && !noCache && buildResult.transient) {
-      log('拉取基础镜像时网络抖动，2 秒后自动重试一次 docker build…');
+      log('构建时网络抖动，2 秒后自动重试一次 docker build…');
       await sleep(2000);
-      buildResult = await checkedRun(buildArgs, 3600_000);
+      buildResult = await checkedRun(buildArgs, seconds * 1000);
     }
     report.buildLog = (buildResult.tail || '').split('\n').slice(-40).join('\n');
     if (buildResult.code !== 0) {
-      step('构建镜像', 'failed', `docker build 退出码 ${buildResult.code}`);
+      step('构建镜像', 'failed', buildResult.killed ? '构建超时（' + seconds + ' 秒）' : `docker build 退出码 ${buildResult.code}`);
       report.ok = false;
       report.failedAt = 'build';
-      report.nextSteps = ['看上面构建日志定位原因（常见：--base 不对、依赖装不上、--compile 命令错误）', '改完对应参数后重跑 tc build'];
+      report.nextSteps = buildResult.killed ? ['检查依赖下载和编译耗时，可用 --build-timeout <秒> 调整单次构建时限'] : ['看上面构建日志定位原因（常见：--base 不对、依赖装不上、--compile 命令错误）', '改完对应参数后重跑 tc build'];
       return report;
     }
     const buildMs = Date.now() - buildStarted;
@@ -225,6 +245,19 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, network = 
     Object.assign(report, { imageId, sizeBytes: Number(size), buildMs });
     step('构建镜像', 'ok', `${String(imageId).slice(0, 19)} · ${(Number(size) / 1024 ** 2).toFixed(0)} MB · ${(buildMs / 1000).toFixed(1)}s`);
     log(`构建完成：${String(imageId).slice(0, 19)}，${(Number(size) / 1024 ** 2).toFixed(0)} MB`);
+
+    // Gate the exact verified image before executing it or delivering a tar.
+    if (scanOptions) {
+      log('正在扫描本地镜像（Trivy）');
+      const scan = await scanImage(imageId, { ...scanOptions, signal });
+      signal.throwIfAborted();
+      report.scan = redactPayload(scan);
+      step('镜像扫描', scan.ok ? 'ok' : 'failed', scanDetail(scan));
+      if (!scan.ok) {
+        return { ...report, ok: false, failedAt: 'scan', nextSteps: [scan.error,
+          '尚未启动、导出或清理镜像。修复问题后重建，或用 tc scan 和镜像 ID 单独复核。'] };
+      }
+    }
 
     // ③ 起容器 + 冒烟（--skip-smoke：用户明确要求跳过探活时）
     if (skipSmoke) {
@@ -334,7 +367,7 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, network = 
         const status = stateNow?.status || 'unknown';
         const exitCode = stateNow ? stateNow.exitCode : -1;
         const exited = probe.exited || status === 'exited' || status === 'dead';
-        const logs = await run({ command: 'docker', args: ['logs', '--tail', '200', container], tailLines: 201, timeoutMs: 30000 }).catch(() => ({ tail: '' }));
+        const logs = await run({ command: 'docker', args: ['logs', '--tail', '200', container], tailLines: 201, timeoutMs: 30000, redact }).catch(() => ({ tail: '' }));
         logs.tail = redact(logs.tail || '');
         report.containerLog = smokeLogExcerpt(logs.tail);
         report.containerState = stateNow;
@@ -401,7 +434,7 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, network = 
         if (builder) {
           active.testImage = testImage;
           const built = await checkedRun(['build', '--platform', platform, ...secretArgs, ...(noCache ? ['--no-cache'] : []), '--target', 'build',
-            '-f', staged.dockerfilePath, '-t', testImage, staged.context], 3600_000);
+            '-f', staged.dockerfilePath, '-t', testImage, staged.context], seconds * 1000);
           if (built.code !== 0) {
             step('运行测试', 'failed', '准备 build 测试阶段失败');
             return { ...report, ok: false, failedAt: 'test', test: { stage: 'build', code: built.code, tail: built.tail },
@@ -422,9 +455,9 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, network = 
           active.testImage = null;
         }
       }
-      report.test = { stage: builder ? 'build' : 'runtime', command: testCommand, code: testResult.code, tail: (testResult.tail || '').split('\n').slice(-30).join('\n') };
+      report.test = { stage: builder ? 'build' : 'runtime', command: redact(testCommand), code: testResult.code, tail: (testResult.tail || '').split('\n').slice(-30).join('\n') };
       if (testResult.code === 0) {
-        step('运行测试', 'ok', testCommand);
+        step('运行测试', 'ok', redact(testCommand));
         log('测试通过');
       } else {
         step('运行测试', 'failed', `退出码 ${testResult.code}`);

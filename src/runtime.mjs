@@ -1,4 +1,5 @@
 // 子进程与 docker 命令封装（imagebuild 只用这两个函数；只依赖 Node 内置模块）。
+import { collectLines, redactSecrets } from './redaction.mjs';
 import { spawn } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
@@ -8,13 +9,13 @@ import path from 'node:path';
  * 跑一个子进程，默认收集输出的最后 80 行（tail）。
  * logFile 可选：传了就把完整输出追加到文件（跨平台；不传则不落盘，避免 /dev/null 在 Windows 上不可用）。
  */
-export async function runCommand({ command, args = [], cwd, env = {}, timeoutMs = 600000, logFile = null, shell = false, onChild = null, signal, tailLines = 80 }) {
+export async function runCommand({ command, args = [], cwd, env = {}, timeoutMs = 600000, logFile = null, shell = false, onChild = null, signal, tailLines = 80, redact = redactSecrets }) {
   let stream = null;
   if (logFile) {
     try {
       await mkdir(path.dirname(logFile), { recursive: true });
-      stream = createWriteStream(logFile, { flags: 'a' });
-      stream.write(`\n$ ${shell ? command : [command, ...args].join(' ')}\n`);
+      stream = createWriteStream(logFile, { flags: 'a', mode: 0o600 });
+      stream.write('\n$ ' + redact(command) + '\n');
     } catch {
       stream = null;
     }
@@ -33,10 +34,14 @@ export async function runCommand({ command, args = [], cwd, env = {}, timeoutMs 
   let tail = '';
   const keep = (chunk) => {
     if (stream) stream.write(chunk);
-    tail = (tail + chunk.toString()).split('\n').slice(-tailLines).join('\n');
+    tail = (tail + chunk).split('\n').slice(-tailLines).join('\n');
   };
-  child.stdout.on('data', keep);
-  child.stderr.on('data', keep);
+  for (const channel of [child.stdout, child.stderr]) {
+    const collect = collectLines(keep, redact);
+    channel.setEncoding('utf8');
+    channel.on('data', collect);
+    channel.once('end', () => collect('', true));
+  }
   const result = await new Promise((resolve) => {
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
@@ -44,7 +49,7 @@ export async function runCommand({ command, args = [], cwd, env = {}, timeoutMs 
     }, timeoutMs);
     child.once('error', (error) => {
       clearTimeout(timer);
-      keep(Buffer.from(error.message));
+      keep(redact(error.message));
       resolve({ code: 127, killed: false });
     });
     child.on('close', (code) => {

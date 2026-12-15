@@ -199,6 +199,19 @@ export function buildPlan({ scan, overrides = {}, sourceLabel }) {
     items: items.filter((item) => item.group === group.id),
   })).filter((group) => group.items.length > 0);
 
+  const nodeRuntime = scan.nodeRuntime;
+  if (nodeRuntime) {
+    if (!edited.has('pythonPackages')) {
+      for (const { name, manifest } of nodeRuntime.python) {
+        notes.push(`将执行 ${nodeRuntime.runner} ${name} 管理 ${manifest} 的独立环境，保留脚本中的平台适配。--python-packages 可覆盖此步骤。`);
+      }
+    }
+    if (nodeRuntime.chromium) {
+      notes.push(!edited.has('buildCommand') && baseFamily(fields.baseImage.value) === 'debian'
+        ? '检测到 Playwright 和 Chromium 安装脚本。构建时将用项目的 Playwright 安装 Chromium 与系统依赖，--compile 可改为自定义步骤。'
+        : '已指定编译步骤或未选 Debian 基础镜像，需自行安装 Playwright 的 Chromium 与系统依赖。');
+    }
+  }
   const plan = {
     sourceDir: scan.sourceDir,
     service: scan.needsService ? null : scan.service || scan.stackRoot || '.',
@@ -231,6 +244,7 @@ export function buildPlan({ scan, overrides = {}, sourceLabel }) {
     pythonServer: scan.pythonServer,
     pythonNeedsSource: Boolean(scan.analysis?.dependencies?.python?.needsSource),
     nodeNeedsSource: Boolean(scan.analysis?.dependencies?.node?.needsSource),
+    nodeRuntime,
     goNeedsSource: Boolean(scan.analysis?.dependencies?.go?.needsSource),
     notes,
     // 需要人处理的问题

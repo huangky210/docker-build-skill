@@ -3,12 +3,12 @@ import { templates } from './templates.mjs';
 // 从计划生成 Dockerfile 与 .dockerignore。
 // 只在「用户没有 Dockerfile」或「明确要求重新生成」时使用。
 import path from 'node:path';
-import { mkdir, cp, readFile, writeFile, rm, stat } from 'node:fs/promises';
+import { mkdir, cp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { exists } from '../lib/fs.mjs';
 import { pythonInstallCommand } from './python.mjs';
 
-const SKIP = new Set(['node_modules', '.git', 'dist', 'build', 'out', 'output', 'coverage', '.cache', '__pycache__', '.venv', 'venv', 'target', '.next', '.nuxt', '.DS_Store']);
+import { contextPrivacy, sensitivePatterns } from './privacy.mjs';
 
 /** `RUN` 一条 shell 命令，处理好引号。 */
 const run = (command) => 'RUN ' + JSON.stringify(['sh', '-c', command]);
@@ -131,9 +131,9 @@ function pythonOverrides(names) {
 }
 
 // 一个目录只选一种安装方式。直接在清单所在目录运行，保留嵌套 -r/-c 和本地路径语义。
-function auxiliaryPython(plan, lines) {
+function auxiliaryPython(plan, lines, manifests = plan.pythonManifests || []) {
   const groups = new Map();
-  for (const file of plan.pythonManifests || []) {
+  for (const file of manifests) {
     const dir = path.posix.dirname(file);
     if (dir === '.' && plan.stack === 'python') continue;
     if (dir !== '.' && plan.pythonNeedsSource) continue;
@@ -163,6 +163,10 @@ function nodeDockerfile(plan, lockfiles, family, lines, installRun) {
   const compile = v('buildCommand');
   const start = v('startCommand') || 'npm start';
   const py = v('pythonPackages') || [];
+  const runtime = plan.nodeRuntime;
+  const managed = plan.pythonEdited ? [] : runtime?.python || [];
+  const managedDirs = new Set(managed.map(({ manifest }) => path.posix.dirname(manifest)));
+  const auxiliary = (plan.pythonManifests || []).filter((file) => !managedDirs.has(path.posix.dirname(file)));
   const needPython = py.length > 0 || (!plan.pythonEdited && plan.pythonManifests?.length > 0);
   const extras = needPython
     ? (family === 'alpine' ? ['python3', 'py3-pip'] : family === 'debian' ? ['python3', 'python3-pip'] : [])
@@ -191,12 +195,19 @@ function nodeDockerfile(plan, lockfiles, family, lines, installRun) {
   // workspace 的本地链接、Yarn PnP 及 postinstall 生成物不能只复制 node_modules。
   lines.push(whole ? 'COPY --from=deps /app/ ./' : 'COPY --from=deps /app/node_modules ./node_modules');
   if (!whole) lines.push('COPY . .');
-  if (needPython) {
+  if (needPython && (!managed.length || auxiliary.length)) {
     lines.push('ENV PIP_BREAK_SYSTEM_PACKAGES=1');
     if (plan.pythonEdited || !plan.pythonManifests?.length) lines.push(pythonOverrides(py));
-    else auxiliaryPython(plan, lines);
+    else auxiliaryPython(plan, lines, auxiliary);
   }
   if (compile) lines.push(run(compile));
+  for (const { name } of managed) {
+    lines.push('RUN --mount=type=cache,target=/root/.cache/pip ' + runtime.runner + ' ' + name);
+  }
+  if (runtime?.chromium && family === 'debian' && !plan.edited?.includes('buildCommand')) {
+    const bin = plan.manager === 'yarn' ? 'yarn exec playwright' : './node_modules/.bin/playwright';
+    lines.push('ENV PLAYWRIGHT_BROWSERS_PATH=/app/.cache/browsers', 'RUN ' + bin + ' install --with-deps chromium');
+  }
   lines.push('ENV NODE_ENV=production', `ENV PORT=${v('port')}`, `EXPOSE ${v('port')}`, jsonCmd(start));
 }
 
@@ -289,6 +300,7 @@ export const DEFAULT_DOCKERIGNORE = [
   'node_modules', '.git', '.gitignore', 'dist', 'build', 'out', 'output', 'coverage',
   '.cache', '__pycache__', '.venv', 'venv', 'target', '.next', '.nuxt', '.DS_Store',
   '*.log', '.env', '.env.*', '*.tar', '*.tar.gz', '*.zip',
+  ...sensitivePatterns,
   'Dockerfile', 'Dockerfile.auto', '.dockerignore',
 ].join('\n') + '\n';
 
@@ -307,16 +319,6 @@ export function mergeDockerignore(baseText, userText) {
   const added = extra.some((line) => line.startsWith('!')) ? extra : extra.filter((line) => !seen.has(line));
   if (added.length) lines.push('', '# 以下来自源码里的 .dockerignore', ...added);
   return lines.join('\n') + '\n';
-}
-
-// stat 跟随符号链接。用设备号和 inode 识别同一个文件的别名，无需读取 env 内容。
-async function fileInfo(file) {
-  try {
-    return await stat(file, { bigint: true });
-  } catch (error) {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  }
 }
 
 // 只对能直接定位的 COPY 本地输入给出预检提示。变量、通配、跨阶段和 heredoc 交给 Docker 解释。
@@ -344,33 +346,11 @@ async function missingCopyNotes(context, text) {
 }
 
 /** 只读复制源码。未提供生成文本时沿用源码的 Dockerfile。 */
-export async function stageContext({ sourceDir, dockerfileText, envFile = null, secretFiles = [], excludeDirs = [] }) {
+export async function stageContext({ sourceDir, dockerfileText, ...options }) {
   const own = dockerfileText == null;
-  const excluded = new Set(excludeDirs);
-  const env = envFile ? await fileInfo(envFile) : null;
-  if (envFile && !env?.isFile()) throw new Error(`env 文件不存在或不是文件：${envFile}`);
-  if (env?.ino === 0n) throw new Error('无法确认运行时 env 文件身份，已停止构建');
-  const protectedFiles = env ? [env] : [];
-  for (const file of secretFiles) {
-    const info = await fileInfo(file);
-    if (!info?.isFile() || !info.ino) throw new Error('无法核对构建凭据文件，已停止构建');
-    protectedFiles.push(info);
-  }
-  const isProtected = async (file) => {
-    const info = await fileInfo(file);
-    return info && protectedFiles.some((p) => info.dev === p.dev && info.ino === p.ino);
-  };
-  const original = path.join(sourceDir, 'Dockerfile');
-  const ignore = path.join(sourceDir, '.dockerignore');
-  if (protectedFiles.length && (await isProtected(original) || await isProtected(ignore) || (own && await isProtected(original + '.dockerignore')))) {
-    throw new Error('运行时 env 文件或构建凭据与 Dockerfile 或 .dockerignore 冲突，请分开存放');
-  }
-  const text = dockerfileText ?? await readFile(original, 'utf8');
-  // 使用项目原生 Dockerfile 名称，让 Docker 自动遵循 Dockerfile.dockerignore 优先级。
-  const userIgnore = await readFile(ignore, 'utf8').catch((error) => {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  });
+  const { accept, userIgnore, result } = await contextPrivacy(sourceDir, own, options);
+  if (result.blockers.length) throw new Error(result.blockers.join('\n'));
+  const text = dockerfileText ?? await readFile(path.join(sourceDir, 'Dockerfile'), 'utf8');
   const merged = own ? userIgnore : mergeDockerignore(DEFAULT_DOCKERIGNORE, userIgnore ?? '');
   const root = await mkdtempSafe();
   const context = path.join(root, 'context');
@@ -387,19 +367,14 @@ export async function stageContext({ sourceDir, dockerfileText, envFile = null, 
         if (dest === context) return true;
         if (dest === dockerfilePath || dest === ignorePath) return false;
         if (!own && dest === dockerfilePath + '.dockerignore') return false;
-        if (excluded.has(path.relative(context, dest).split(path.sep).join('/'))) return false;
-        const name = path.basename(src);
-        // 首次构建可能尚未指定 env。复制前排除，避免被 .dockerignore 的反向规则重新纳入。
-        if (name === '.git' || (!own && SKIP.has(name)) || /\.env$|^\.env\./i.test(name)) return false;
-        if (!own && /^(?:\.m2|\.gradle)$/i.test(name)) return false;
-        if (!own && /^(?:\.npmrc|\.pypirc|pip\.conf|pip\.ini|\.netrc|_netrc)$/i.test(name)) return false;
-        return !protectedFiles.length || !(await isProtected(src));
+        return accept(src, path.relative(context, dest).split(path.sep).join('/'));
       },
     });
     if (merged !== null) await writeFile(ignorePath, merged, { flag: 'wx' });
     await writeFile(dockerfilePath, text, { flag: 'wx' });
-    const notes = own ? await missingCopyNotes(context, text) : [];
-    return { context, dockerfilePath, cleanup, notes };
+    const notes = [...result.notes];
+    if (own) notes.push(...await missingCopyNotes(context, text));
+    return { context, dockerfilePath, cleanup, notes, sensitiveFiles: result.sensitiveFiles };
   } catch (error) {
     await cleanup();
     throw error;
