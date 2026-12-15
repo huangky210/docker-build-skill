@@ -104,6 +104,17 @@ test('README / package / 文档：GitHub 安装入口、必需说明、本地链
   assert.equal(pkg.type, 'module');
   assert.ok(!pkg.dependencies || Object.keys(pkg.dependencies).length === 0, '仓库应零外部依赖（无需 npm install）');
   assert.match(pkg.scripts.audit, /audit-skill/);
+  assert.equal(pkg.license, 'MIT', 'package.json 应声明 MIT 许可');
+  const license = await readFile(path.join(ROOT, 'LICENSE'), 'utf8');
+  assert.match(license, /^MIT License/m);
+  assert.match(license, /Copyright \(c\) 2026/);
+  assert.match(readme, /\[MIT\]\(LICENSE\)/);
+  // GitHub Actions：Ubuntu 全量测试+审计；三平台可移植性；不依赖仓库密钥
+  const workflow = await readFile(path.join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+  for (const word of ['node --test tests/*.test.mjs', 'audit-skill.mjs', 'windows-latest', 'macos-latest', 'ubuntu-latest', 'node-version', 'install-skill.mjs']) {
+    assert.ok(workflow.includes(word), `CI workflow 缺：${word}`);
+  }
+  assert.ok(!/secrets\./.test(workflow), 'CI 不应依赖仓库 secrets');
 
   // README 本地链接都指向真实文件
   for (const match of readme.matchAll(/\]\(([^)\s]+)\)/g)) {

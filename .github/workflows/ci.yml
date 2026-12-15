@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests & audit (Ubuntu, Node 22)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Environment
+        run: |
+          node -v
+          docker version --format 'Docker {{.Server.Version}}'
+
+      # 真实构建用例只需要 node:22-alpine；Docker Hub 偶发限流/抖动时重试
+      - name: Pre-pull base image (retry)
+        run: |
+          ok=0
+          for i in 1 2 3; do
+            if docker pull node:22-alpine; then ok=1; break; fi
+            sleep 10
+          done
+          [ "$ok" = "1" ] || { echo "docker pull failed"; exit 1; }
+
+      - name: Tests (node --test)
+        run: node --test tests/*.test.mjs
+
+      - name: Install skill to all hosts & audit
+        run: |
+          mkdir -p "$HOME/.agents" "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini"
+          node bin/install-skill.mjs
+          node scripts/audit-skill.mjs
+
+      - name: CLI smoke
+        run: |
+          node bin/toolchain.mjs --help | head -3
+          node bin/toolchain.mjs build examples/hello-api --dry-run --json | head -c 300
+
+  portability:
+    name: Portability (${{ matrix.os }}, Node 22)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Create host dirs & install skill
+        run: node -e "const fs=require('fs'),os=require('os'),path=require('path');for(const d of ['.agents','.claude','.codex','.gemini'])fs.mkdirSync(path.join(os.homedir(),d),{recursive:true});"
+
+      - name: Install & audit
+        run: |
+          node bin/install-skill.mjs
+          node scripts/audit-skill.mjs
+
+      - name: Skill packaging & portability tests
+        run: node --test tests/skill-packaging.test.mjs tests/skill-portability.test.mjs

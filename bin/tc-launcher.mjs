@@ -19,6 +19,8 @@ const SKILL_NAME = '__SKILL_NAME__';
 const HERE = path.dirname(fileURLToPath(import.meta.url)); // <skill>/bin
 const SKILL_DIR = path.resolve(HERE, '..');
 const ENV_HOME = '__ENV_HOME__';
+// 安装器会用 JSON.stringify(工具链目录) 注入，Windows 路径的反斜杠不会破坏 JS 字符串
+const BAKED_HOME = __TC_HOME__;
 
 function recordedToolchain() {
   try {
@@ -45,7 +47,7 @@ const candidates = [
   process.env.CONTRACT_TOOLCHAIN_HOME,
   findProjectToolchain(process.cwd()),
   recordedToolchain(),
-  '__TC_HOME__',
+  BAKED_HOME,
 ].filter(Boolean);
 
 const home = candidates.find((candidate) => existsSync(path.join(candidate, 'bin', 'toolchain.mjs')));

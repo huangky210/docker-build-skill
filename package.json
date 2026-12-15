@@ -4,10 +4,13 @@
   "private": true,
   "type": "module",
   "description": "自动打镜像（docker-build）：扫描 → 逐项确认/覆盖 → 构建镜像 → 冒烟 → 测试；可作为 agent 技能装到 Gemini CLI / Codex CLI / Claude Code / DSH，也可直接 CLI / Web 使用",
+  "license": "MIT",
   "scripts": {
     "test": "node --test tests/*.test.mjs",
     "audit": "node scripts/audit-skill.mjs",
     "serve": "node bin/toolchain.mjs build-serve"
   },
-  "engines": { "node": ">=18" }
+  "engines": {
+    "node": ">=18"
+  }
 }

@@ -102,7 +102,7 @@ async function installHost(key, name, skillId = DEFAULT_SKILL) {
   }
   // 启动器：同一个 Node 模板，按 skill 替换名字 / 默认工具链 / 环境变量名
   const script = (await readFile(LAUNCHER_TEMPLATE, 'utf8'))
-    .replaceAll('__TC_HOME__', TOOLCHAIN_DIR)
+    .replaceAll('__TC_HOME__', JSON.stringify(TOOLCHAIN_DIR))
     .replaceAll('__SKILL_NAME__', skillId)
     .replaceAll('__ENV_HOME__', source.envHome);
   const bin = path.join(target, 'bin', 'tc');

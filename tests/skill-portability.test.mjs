@@ -58,8 +58,11 @@ test('安装器：四宿主安装、只装指定宿主、跳过不存在的宿�
       assert.equal(record.skill, 'docker-build');
       assert.equal(record.envHome, 'DOCKER_BUILD_TOOLCHAIN_HOME');
       assert.equal(record.toolchain, ROOT, 'toolchain.json 应记录仓库根目录');
-      const mode = (await stat(path.join(dir, 'bin', 'tc'))).mode;
-      assert.ok((mode & 0o111) !== 0, 'bin/tc 应可执行');
+      // Windows 上 chmod 不生效（无 POSIX exec 位），只在 POSIX 平台断言
+      if (process.platform !== 'win32') {
+        const mode = (await stat(path.join(dir, 'bin', 'tc'))).mode;
+        assert.ok((mode & 0o111) !== 0, 'bin/tc 应可执行');
+      }
     }
 
     // 内容与源逐字节一致
@@ -174,7 +177,7 @@ test('启动器解析顺序：环境变量 > 项目内 toolchain/ > 安装记录
     await mkdir(path.join(orphanSkill, 'bin'), { recursive: true });
     const templateText = await readFile(LAUNCHER_TEMPLATE, 'utf8');
     const baked = templateText
-      .replaceAll('__TC_HOME__', path.join(base, 'nowhere-toolchain'))
+      .replaceAll('__TC_HOME__', JSON.stringify(path.join(base, 'nowhere-toolchain')))
       .replaceAll('__SKILL_NAME__', 'docker-build')
       .replaceAll('__ENV_HOME__', 'DOCKER_BUILD_TOOLCHAIN_HOME');
     await writeFile(path.join(orphanSkill, 'bin', 'tc'), baked);

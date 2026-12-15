@@ -10,7 +10,7 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const TOOLCHAIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const HOME = process.env.HOME || '';
+const HOME = process.env.HOME || process.env.USERPROFILE || '';
 
 const SKILLS = {
   'docker-build': { dir: path.join('skills', 'docker-build') },

@@ -1,5 +1,8 @@
 # docker-build-skill · 自动打镜像
 
+[![CI](https://github.com/huangky210/docker-build-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/huangky210/docker-build-skill/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 给一个代码目录或压缩包，**扫描 → 逐项确认/覆盖 → 构建镜像 → 起容器冒烟 → 跑测试**；失败时停下告诉你卡在哪、下一步怎么改。
 可作为 agent 技能装到 **Gemini CLI / Codex CLI / Claude Code / DeepSeek Harness**，也可以直接当 CLI 或本机 Web 页面用。
 
@@ -135,6 +138,11 @@ node bin/install-skill.mjs         # 审计前先装到本机宿主（审计会�
 node scripts/audit-skill.mjs       # 41 项：结构/元数据/触发/安装/交互契约/错误处理/文档/可移植性
 ```
 
+**CI（GitHub Actions）**：`.github/workflows/ci.yml`
+
+- `Tests & audit (Ubuntu, Node 22)`：预拉 `node:22-alpine` → 全量 83 项测试（真实构建/冒烟/测试）→ 安装四宿主 + 41 项审计 → CLI 冒烟。
+- `Portability (ubuntu / macos / windows, Node 22)`：创建宿主目录 → 安装技能 → 审计 → 技能打包与可移植性测试（无需 Docker）；验证 Windows `tc.cmd`/路径注入与 macOS/Linux 的 Node 启动器。
+
 - `tests/imagebuild*.test.mjs`：扫描、计划、分组、Dockerfile 生成、真实构建/冒烟/测试、失败决策、交互式伪 TTY、多语言/依赖分层/全字段覆盖、TCP 探活、真实样例。
 - `tests/build-web.test.mjs`：Web API（计划/构建/失败重试/上传/中断）与页面静态检查。
 - `tests/skill-packaging.test.mjs` / `tests/skill-portability.test.mjs`：技能打包/审计、四宿主安装与逐字节一致、Node 启动器解析顺序、文档链接与平台说明。
@@ -151,6 +159,8 @@ docs/                    DOCKER-BUILD-SKILL.md（安装/交互/故障/移植/边
 examples/hello-api/      最小示例
 tests/                   imagebuild 全家桶 + build-web + skill-packaging + skill-portability
 scripts/audit-skill.mjs  技能标准化审计（只读）
+.github/workflows/ci.yml GitHub Actions CI（Ubuntu 全量测试+审计；三平台可移植性）
+LICENSE                  MIT 许可证
 ```
 
 ## 已知边界（摘要）
@@ -162,6 +172,10 @@ scripts/audit-skill.mjs  技能标准化审计（只读）
 - `--env-file` 是兼容别名：Node 20+ 会先校验该路径，建议统一用 `--runtime-env-file`。
 - 完整清单见 [docs/DOCKER-BUILD-SKILL.md](docs/DOCKER-BUILD-SKILL.md) 第 7 节。
 
+## License
+
+[MIT](LICENSE) © 2026 Kunyao Huang (huangky210)。可自由使用、修改、分发（保留版权与许可声明）。
+
 ## 文档索引
 
 - [docs/DOCKER-BUILD-SKILL.md](docs/DOCKER-BUILD-SKILL.md) — 交付说明：安装、交互、故障恢复、三平台移植、已知边界、验证记录
@@ -169,3 +183,5 @@ scripts/audit-skill.mjs  技能标准化审计（只读）
 - [skills/docker-build/SKILL.md](skills/docker-build/SKILL.md) — agent 协议与路由
 - [skills/docker-build/references/stacks.md](skills/docker-build/references/stacks.md) — 各语言栈 Dockerfile 规则、依赖分层、包名映射
 - [skills/docker-build/references/failure-playbook.md](skills/docker-build/references/failure-playbook.md) — 失败排查手册
+- [LICENSE](LICENSE) — MIT 许可证
+- [.github/workflows/ci.yml](.github/workflows/ci.yml) — GitHub Actions CI
