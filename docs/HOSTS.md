@@ -25,6 +25,8 @@ node "$HOME\.codex\skills\docker-build\bin\tc" --version
 触发条件写在 `description` 中，保留 `allowed-tools` 供支持该字段的宿主使用。
 `SKILL.md` 里的命令都是普通 shell 命令，不需要宿主专有工具名；把 `tc` 换成 `<技能目录>/bin/tc` 也能直接跑。
 
+在 Windows 上，压缩包检查优先使用系统自带的 `System32\tar.exe` 处理 tar 与 zip，避免 Git Bash 误读盘符。
+
 ## 安装后验证
 
 重启宿主，在项目根目录用 `$docker-build` 发出请求，也可将下面的路径替换为所选宿主的路径运行。使用 `node` 启动也适用于下载后没有保留执行权限的文件。

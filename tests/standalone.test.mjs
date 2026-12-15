@@ -85,7 +85,8 @@ test('web gives separate read-only source actions and handles archives with hidd
   const archive = path.join(root, 'source.tar');
   await mkdir(path.join(project, 'app'));
   await writeFile(path.join(project, 'app', 'index.js'), 'console.log(1)');
-  execFileSync('tar', ['-cf', archive, '-C', project, '.env', 'app']);
+  const tar = process.platform === 'win32' ? path.join(process.env.SystemRoot, 'System32', 'tar.exe') : 'tar';
+  execFileSync(tar, ['-cf', archive, '.env', 'app'], { cwd: project });
   const response = await post({ mode: 'privacy', path: archive });
   assert.equal(response.status, 200);
   const raw = await response.text();

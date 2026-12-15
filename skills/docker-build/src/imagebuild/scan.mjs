@@ -550,9 +550,14 @@ export async function prepareSource(input, { signal, keepArchiveRoot = false } =
   const { tmpdir } = await import('node:os');
   const dir = await mkdtemp(path.join(tmpdir(), 'tc-src-'));
   const { runCommand } = await import('../runtime.mjs');
-  const extract = /\.zip$/i.test(abs)
+  // On Windows, Git Bash's GNU tar treats C: as a remote host. Prefer
+  // the native libarchive tar for both tar and zip, even inside a Bash shell.
+  const nativeTar = process.platform === 'win32' && process.env.SystemRoot &&
+    path.join(process.env.SystemRoot, 'System32', 'tar.exe');
+  const tar = nativeTar && await exists(nativeTar) ? nativeTar : 'tar';
+  const extract = tar === 'tar' && /\.zip$/i.test(abs)
     ? { command: 'unzip', args: ['-q', abs, '-d', dir] }
-    : { command: 'tar', args: ['-xf', abs, '-C', dir] };
+    : { command: tar, args: ['-xf', abs, '-C', dir] };
   try {
     const result = await runCommand({ ...extract, timeoutMs: 300000, signal });
     if (result.code !== 0) throw new Error(`解压失败：${result.tail.split('\n').slice(-2).join(' ')}`);
