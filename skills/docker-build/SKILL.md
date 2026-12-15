@@ -33,7 +33,7 @@ tc build ./repo --service services/api --dry-run --json
 - `--json` 不交互，stdout 返回一份 JSON，人读日志走 stderr。`--dry-run` 不执行 Docker。`ok: true` 表示扫描成功，查看 `executable` 和 `blockers` 判断计划能否执行。
 - `needsService` 为真时，列出 `services` 中的相对目录，依用户指定或明确的构建目标选一个。根目录用 `--service .`。选择后重新扫描。若要逐个构建，给每个服务独立标签、报告和交付文件。
 - 确认 `service`、`stackRoot`、`hasDockerfile`、`stack`、`languages` 和 `coverage`。`stackRoot` 是相对构建目录。压缩包解开后的临时路径会被清理，重跑时仍用原压缩包路径。
-- 更换源码路径或服务后重新核对参数。依赖跨目录共享文件时，选择包含这些文件的共同根目录和自有 Dockerfile。
+- 更换源码路径、服务或模块后重新核对参数。Maven 聚合工程与 npm workspaces 从共同根扫描，查看 `modules` 和 `module`。多个可执行模块用 `--module services/orders` 选择并重新扫描，保留共享依赖。独立服务仍用 `--service`。
 
 ### 2. 核对计划
 
@@ -63,6 +63,9 @@ tc build ./repo --service services/api --yes --json \
 ```
 
 按实际需要保留参数。非交互执行必须传 `--yes`。终端交互模式去掉 `--yes` 和 `--json`。可用 `--base`、`--start`、`--install`、`--compile`、`--test`、`--python-packages`、`--system-packages` 或重复的 `--set`。传入覆盖后先用相同选项预览。
+
+- 外部数据库用 `--network <已有网络>` 和 `--runtime-env-file <外部配置文件>`。核对测试库、网络别名和读写范围，避免在生产数据上运行迁移或测试。回载验证需再次提供网络和运行配置。
+- 私有依赖用 `--build-secret npmrc=/外部目录/配置` 或对应包管理器的标识。先核对可信源码、包安装脚本、镜像和依赖源。只索取文件路径，不收集令牌原文。凭据只在构建步骤挂载，私有源认证复验加 `--no-cache`。详见[模块、网络和凭据](references/stacks.md#模块网络和凭据)。
 
 仅索取运行时变量名和文件路径，优先将文件放在源码目录外。`--runtime-env-file` 仅注入冒烟和测试容器。兼容别名 `--env-file` 可能与 Node 参数冲突。临时上下文会过滤指定文件、同一文件的链接、`.env`、`*.env` 和 `.env.*`，包含同模式样例。另存的副本仍需排除。检查日志并遮盖敏感内容。
 

@@ -15,6 +15,9 @@ function usage() {
                           --yes 非交互构建确认，--service <相对目录> 选择服务（根目录用 .）
                           --save f.tar 导出并核验 tar，--rm 成功后移除本地标签
                           --skip-smoke 跳过探活；--no-cache 不用构建缓存；--source <路径> 等价于位置参数
+                          --module <相对目录> 由根项目构建目标模块及共享依赖（Maven、npm workspaces）
+                          --network <网络名> 为冒烟和容器测试加入一个已有 Docker 网络
+                          --build-secret <标识=文件路径> 临时挂载外部私有仓库配置（npmrc、pipconf、maven-settings、gradle-properties）
                           --runtime-env-file 注入运行环境变量（--env-file 兼容别名）
                           --set key=value 覆盖任意字段（可重复；列表用逗号，如 --set pythonPackages=fastapi,uvicorn）
                           --languages "Node.js + Python" / --python-packages a,b / --system-packages a,b
@@ -34,7 +37,7 @@ function parseArgs(argv) {
   const out = { options: {}, positional: [] };
   const takesValue = new Set([
     '--port', '--tag', '--base', '--start', '--compile', '--install', '--test', '--env', '--save', '--health',
-    '--service', '--platform', '--env-file', '--runtime-env-file', '--set', '--python-packages', '--system-packages',
+    '--service', '--module', '--network', '--build-secret', '--platform', '--env-file', '--runtime-env-file', '--set', '--python-packages', '--system-packages',
     '--frontend-deps', '--backend-packages', '--languages', '--source', '--path',
   ]);
   const allowEmpty = new Set(['--health', '--env', '--frontend-deps', '--backend-packages', '--python-packages', '--system-packages']);
@@ -53,7 +56,7 @@ function parseArgs(argv) {
     if (takesValue.has(item)) {
       const value = inline ?? argv[++i];
       if (value === undefined || (!value.trim() && !allowEmpty.has(item)) || (inline === undefined && value.startsWith('--'))) throw new Error(`${item} 需要一个值`);
-      if (item === '--set') (out.options.set ??= []).push(value);
+      if (item === '--set' || item === '--build-secret') (out.options[item.slice(2)] ??= []).push(value);
       else out.options[item.slice(2)] = value;
       continue;
     }

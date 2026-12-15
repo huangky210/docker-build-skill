@@ -2,6 +2,7 @@
 import path from 'node:path';
 import { lstat, readFile } from 'node:fs/promises';
 import { inventory } from './analyze.mjs';
+import { inspectReactor, pomText } from './maven.mjs';
 
 const library = 'public.ecr.aws/docker/library/';
 const javaName = /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/;
@@ -56,13 +57,14 @@ function collectOutput(meta, customBuild, start) {
     : meta.manager === 'gradle' ? 'build/classes/java/main build/resources/main build/dependency'
       : 'classes';
   if (meta.boot && (!customStart || /(?:^|\s)(?:\.\/|\/app\/)?app\.jar(?:\s|$)/.test(start))) {
-    const normalize = bootArchive(meta.manager === 'maven' ? 'target' : 'build/libs');
+    const normalize = bootArchive(meta.module ? meta.module + '/target' : meta.manager === 'maven' ? 'target' : 'build/libs');
     return customBuild ? 'if [ ! -f /out/app.jar ]; then\n' + normalize + '\nfi' : normalize;
   }
   if (!customBuild && !customStart && meta.manager === 'javac') return 'cp -R classes /out/';
   return [
     'set -eu',
     'if [ -z "$(ls -A /out)" ]; then',
+    ...(meta.module ? ['  cd ' + meta.module] : []),
     '  for file in ' + paths + (customStart ? ' *.jar *.class target/*.jar build/libs/*.jar dist/*.jar' : '') + '; do',
     '    [ -e "$file" ] && [ ! -L "$file" ] || continue',
     '    mkdir -p "/out/$(dirname "$file")"',
@@ -79,28 +81,16 @@ function springPort(config) {
   return port > 0 && port <= 65535 ? port : null;
 }
 
-export async function inspectJava(dir, analysis, excludeDirs = []) {
+async function javaSources(dir, excludeDirs) {
   const { files, truncated } = await inventory(dir, { excludeDirs });
   const names = new Set(files.map((file) => path.relative(dir, file).split(path.sep).join('/')));
   // 清单、脚本和源码只能来自盘点中的常规文件，不跟随指向项目外的符号链接。
   const regular = async (name) => names.has(name) && (await lstat(path.join(dir, name))).isFile();
   const read = async (name) => await regular(name) ? readFile(path.join(dir, name), 'utf8') : '';
-  const maven = await regular('pom.xml');
-  const gradleFile = await regular('build.gradle.kts') ? 'build.gradle.kts' : 'build.gradle';
-  const gradle = !maven && await regular(gradleFile);
-  const manager = maven ? 'maven' : gradle ? 'gradle' : 'javac';
-  const manifest = (maven ? await read('pom.xml') : gradle ? await read(gradleFile) : '')
-    .replace(/<!--[\s\S]*?-->|\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, '');
-  const notes = [];
-  const version = javaVersion(manifest, await read('.java-version'), notes);
-  const wrapper = maven ? await regular('mvnw') : gradle && await regular('gradlew');
-  const temurin = library + 'eclipse-temurin:' + version;
-  const baseImage = !wrapper && maven ? library + 'maven:3.9-eclipse-temurin-' + version
-    : !wrapper && gradle ? library + 'gradle:' + (version >= 25 ? '9' : '8') + '-jdk' + version : temurin + '-jdk';
-  const runtimeImage = temurin + '-jre';
-  const boot = maven ? /<artifactId>\s*spring-boot-maven-plugin\s*<\/artifactId>/.test(manifest)
-    : gradle && /(?:\bid\s*\(?\s*|apply\s+plugin:\s*)["']org\.springframework\.boot["']/.test(manifest);
-  const spring = boot || /org\.springframework\.boot|spring-boot-starter/.test(manifest);
+  return { names, regular, read, truncated };
+}
+
+async function inspectEntry({ names, read, truncated }, manifest, maven, gradle) {
   const declared = (maven ? /<(?:mainClass|start-class)>\s*([^<]+)</
     : /\b(?:mainClass(?:Name)?)(?:\.set)?\s*(?:=|\()?\s*["']([^"']+)["']/).exec(manifest)?.[1].trim();
   const entries = [];
@@ -115,17 +105,60 @@ export async function inspectJava(dir, analysis, excludeDirs = []) {
   let selected = entries.length === 1 ? entries[0] : null;
   if (declared && !/^\$\{[\w.-]+\}$/.test(declared)) selected = entries.find((entry) => entry.name === declared);
   if (truncated || (maven && /<packaging>\s*(?:pom|war)\s*<\/packaging>/.test(manifest))) selected = null;
-  if (!selected) notes.push('Java 主类缺失、存在多个入口或项目布局不支持自动判断。请核对后指定 --start 和必要的 --compile。');
+  return { selected, hasTests };
+}
+
+export async function inspectJava(dir, analysis, excludeDirs = [], { module: requested } = {}) {
+  const root = await javaSources(dir, excludeDirs);
+  const { names, regular, read } = root;
+  const maven = await regular('pom.xml');
+  const gradleFile = await regular('build.gradle.kts') ? 'build.gradle.kts' : 'build.gradle';
+  const gradle = !maven && await regular(gradleFile);
+  const manager = maven ? 'maven' : gradle ? 'gradle' : 'javac';
+  const rootManifest = maven ? pomText(await read('pom.xml'))
+    : gradle ? (await read(gradleFile)).replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, '') : '';
+  const notes = [];
+  const reactor = await inspectReactor({
+    manifest: maven ? rootManifest : '', requested, read, notes, truncated: root.truncated,
+    async inspect(module, child) {
+      // 以模块为起点重新盘点，保留深层 Java 包路径，仍排除无关服务。
+      const prefix = module + '/';
+      const excluded = excludeDirs.filter((d) => d.startsWith(prefix)).map((d) => d.slice(prefix.length));
+      const files = await javaSources(path.join(dir, module), excluded);
+      if (files.truncated) throw new Error('Maven 模块文件盘点不完整：' + module);
+      const entry = await inspectEntry(files, child, true, false);
+      if (entry.selected) entry.selected.file = prefix + entry.selected.file;
+      return { ...entry, read: files.read };
+    },
+  });
+  const { selected, hasTests } = reactor || await inspectEntry(root, rootManifest, maven, gradle);
+  const module = reactor?.module;
+  const manifest = reactor?.manifest || rootManifest;
+  const combined = reactor?.combined || manifest;
+  const version = javaVersion(combined, await read('.java-version'), notes);
+  const wrapper = maven ? await regular('mvnw') : gradle && await regular('gradlew');
+  const temurin = library + 'eclipse-temurin:' + version;
+  const baseImage = !wrapper && maven ? library + 'maven:3.9-eclipse-temurin-' + version
+    : !wrapper && gradle ? library + 'gradle:' + (version >= 25 ? '9' : '8') + '-jdk' + version : temurin + '-jdk';
+  const runtimeImage = temurin + '-jre';
+  const boot = maven ? /<artifactId>\s*spring-boot-maven-plugin\s*<\/artifactId>/.test(manifest.replace(/<pluginManagement\b[^>]*>[\s\S]*?<\/pluginManagement>/g, ''))
+    : gradle && /(?:\bid\s*\(?\s*|apply\s+plugin:\s*)["']org\.springframework\.boot["']/.test(manifest);
+  const spring = boot || /org\.springframework\.boot|spring-boot-starter/.test(manifest);
+  if (!selected && !reactor?.modules.length) notes.push('Java 主类缺失、存在多个入口或项目布局不支持自动判断。请核对后指定 --start 和必要的 --compile。');
   if (maven && names.has(gradleFile)) notes.push('同时检测到 Maven 和 Gradle，本次按 pom.xml 构建。');
   const entry = selected?.name;
   let build, classpath, test, init;
   if (maven) {
-    const mvn = (wrapper ? 'sh ./mvnw' : 'mvn') + ' -B -ntp';
+    const tool = (wrapper ? 'sh ./mvnw' : 'mvn') + ' -B -ntp';
+    const mvn = tool + (module ? ' -pl ' + module + ' -am' : '');
     build = mvn + ' -DskipTests package';
-    if (boot && !/<goal>\s*repackage\s*<\/goal>|<artifactId>\s*spring-boot-starter-parent\s*<\/artifactId>/.test(manifest)) {
-      build += ' spring-boot:repackage';
+    if (boot && !/<goal>\s*repackage\s*<\/goal>|<artifactId>\s*spring-boot-starter-parent\s*<\/artifactId>/.test(combined)) {
+      // 不对上游共享库执行 repackage。缺少生命周期绑定时，先安装依赖再只打包应用模块。
+      build = module
+        ? mvn + ' -DskipTests install && ' + tool + ' -pl ' + module + ' -DskipTests package spring-boot:repackage'
+        : build + ' spring-boot:repackage';
     }
-    if (!boot && /<dependencies\b/.test(manifest)) build += ' dependency:copy-dependencies -DincludeScope=runtime';
+    if (!boot && (module || /<dependencies\b/.test(manifest))) build += ' dependency:copy-dependencies -DincludeScope=runtime';
     if (hasTests) test = mvn + ' test';
     classpath = 'target/classes:target/dependency/*';
   } else if (gradle) {
@@ -148,11 +181,12 @@ export async function inspectJava(dir, analysis, excludeDirs = []) {
   let port = null;
   if (spring) {
     for (const name of ['application.properties', 'application.yml', 'application.yaml']) {
-      port = springPort(await read('src/main/resources/' + name));
+      port = springPort(await (reactor?.read || read)('src/main/resources/' + name));
       if (port) break;
     }
   }
   return {
+    ...(reactor && { module, modules: reactor.modules }),
     manager, baseImage, runtimeImage, versionHint: version, versionFrom: 'Java 构建配置或默认 JDK 21',
     entry: selected?.file || null, mainClass: entry || null, build, buildFrom: manager + ' 构建',
     start, startFrom: selected ? 'Java 入口 ' + entry : null,
@@ -161,7 +195,7 @@ export async function inspectJava(dir, analysis, excludeDirs = []) {
   };
 }
 
-export function renderJava({ plan, meta, lines, run, jsonCmd, systemSteps, family }) {
+export function renderJava({ plan, meta, lines, run, buildRun = run, jsonCmd, systemSteps, family }) {
   const base = plan.value('baseImage');
   const build = plan.value('buildCommand');
   const start = plan.value('startCommand');
@@ -176,7 +210,7 @@ export function renderJava({ plan, meta, lines, run, jsonCmd, systemSteps, famil
   lines.push('WORKDIR /app', ...systemSteps(plan, family), 'COPY . .', 'RUN mkdir -p /out');
   if (plan.value('installCommand')) lines.push(run(plan.value('installCommand')));
   if (meta.init && !customBuild) lines.push(run("printf '%s\\n' '" + meta.init + "' > /tmp/tc.init.gradle"));
-  if (build) lines.push(run(build));
+  if (build) lines.push(buildRun(build));
   lines.push(run(collectOutput(meta, customBuild, start)));
   // 自定义 JDK 可能与推断的 JRE 版本不匹配，使用同一基底确保字节码兼容性。
   const runtime = base === meta.baseImage ? meta.runtimeImage : base;

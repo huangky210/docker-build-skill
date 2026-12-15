@@ -129,7 +129,7 @@ tc build ./repo --service api --platform linux/arm64 --health /health \
 - 优先使用选中服务自有的 Dockerfile。没有该文件时，支持 Node.js、Python、Go、静态站点、Java、Ruby、PHP、Rust 和 .NET 九种自动模板。详见[模板规则](../skills/docker-build/references/stacks.md)。
 - Java 需要可确定的主类和产物，支持纯 javac、Maven、Gradle 与常见 Spring Boot 布局。Rust 需确定 Cargo 二进制入口，.NET 需检查可运行项目和目标框架。两者自定义编译时应将运行产物放入 `/out/`。
 - Ruby 的 Bundler 和 PHP 的 Composer 依赖可能需要额外系统库、扩展或私有源。请核对实际服务入口和监听端口。PHP 内置服务器仅用于开发验证。
-- 每次构建一个服务。涉及共享工作区依赖时请在共同根提供 Dockerfile。没有 Compose 或 Kubernetes 编排。
+- 每次构建一个服务。Maven 聚合与 npm workspaces 在共同根使用 `--module`。通过 `--network` 指定运行容器的已有网络，`--build-secret` 在安装或编译时挂载外部私有源配置。详见[模块、网络和凭据](../skills/docker-build/references/stacks.md#模块网络和凭据)。没有 Compose 或 Kubernetes 编排。
 - 只对可信源码和压缩包执行构建。临时上下文排除指定 env 文件、链接别名及常见 env 命名，另存副本、其它配置文件和程序自行输出的日志仍需检查。
 - Web 仅供本机单人使用。上传限 512 MiB，未结束的失败任务上传包约两小时后过期。服务重启后任务记录消失。
 - 实际安装仍取决于镜像、网络、依赖源和系统包兼容性。TCP、HTTP 健康检查、项目测试和业务验收分别报告。
@@ -148,11 +148,12 @@ tc build ./repo --service api --platform linux/arm64 --health /health \
 
 运行 `npm test` 检查回归，运行 `npm run test:images:all` 执行[真实镜像验收](../tests/acceptance/README.md)。离线或 Docker 不可用时，不能用扫描通过代替实际镜像验收。隔离安装审计只核对目录、启动器和协议，不代表已在四款客户端中逐一触发。
 
-全量计划包含 24 个场景。核心 10 例覆盖基础模板、多服务、自有 Dockerfile 与预期测试失败，4 个变体验证 pnpm、Yarn、Flask 和混合依赖。扩展 6 例使用无 Dockerfile 的代码，分别验证纯 javac、Maven、Ruby、PHP、Rust 和 .NET。另有 4 例框架服务覆盖 Gradle、Spring Boot Web、Rails API 和 Rack。可从仓库根目录单独执行扩展组或框架组。
+全量计划包含 30 个场景。六例集成验收覆盖独立 PostgreSQL 和 MySQL、带认证的 npm 和 PyPI、Maven 聚合模块及 npm workspaces。核心 10 例覆盖基础模板、多服务、自有 Dockerfile 与预期测试失败，4 个变体验证 pnpm、Yarn、Flask 和混合依赖。扩展 6 例使用无 Dockerfile 的代码，分别验证纯 javac、Maven、Ruby、PHP、Rust 和 .NET。另有 4 例框架服务覆盖 Gradle、Spring Boot Web、Rails API 和 Rack。可从仓库根目录单独执行扩展组或框架组。
 
 ```sh
 TC_REPORT=extended.json node tests/acceptance/run.mjs --extended
 TC_REPORT=frameworks.json npm run test:images:frameworks
+TC_REPORT=integrations.json npm run test:images:integrations
 ```
 
 检查报告中的测试阶段和退出码。正向场景还需核对导出摘要、回载后的镜像 ID 与平台，以及服务接口返回的业务结果。测试范围以本次实际运行的场景和架构为准。

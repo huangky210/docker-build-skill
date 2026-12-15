@@ -8,6 +8,7 @@ node tests/acceptance/run.mjs go go-fail
 node tests/acceptance/run.mjs --extended
 node tests/acceptance/run.mjs --variants
 npm run test:images:frameworks
+npm run test:images:integrations
 TC_REPORT=acceptance.json npm run test:images:all
 ```
 
@@ -33,7 +34,15 @@ TC_REPORT=acceptance.json npm run test:images:all
 | `rails` | 启动 Rails 7.2 API 服务，验证路由、控制器响应头与正文 |
 | `rack` | 由 rackup 加载 config.ru，验证健康、业务及 404 响应 |
 
-框架组禁止自带 Dockerfile 及覆盖镜像、安装、编译和启动命令。Java 样例仅传入端口，Ruby 样例另传测试命令。除了容器退出码，报告还校验框架对应的断言输出并记录在 `proof` 中。四例均需能连接依赖源，包括 Maven Central、RubyGems 和 Alpine 包仓库。全量运行共 24 例，含 1 个预期失败控制。
+框架组禁止自带 Dockerfile 及覆盖镜像、安装、编译和启动命令。Java 样例仅传入端口，Ruby 样例另传测试命令。除了容器退出码，报告还校验框架对应的断言输出并记录在 `proof` 中。四例均需能连接依赖源，包括 Maven Central、RubyGems 和 Alpine 包仓库。全量运行共 30 例，含 1 个预期失败控制。
+
+### 六个集成样例
+
+六个项目均无 Dockerfile。使用本机 Docker 引擎和默认 BuildKit 构建器。需要 Docker 网络管理能力、构建容器能访问默认 IPv4 bridge 上的测试仓库，以及对公开基础镜像与依赖源的访问。建议用 Node 22.15 或更新版本读取 zstd 压缩镜像层。
+
+- `postgres` 和 `mysql` 各自创建独立网络与数据库容器，不发布数据库端口。通过 SQL 等待就绪，冒烟与测试分别写入 6 和 7。回载服务从同一个库查询乘积并写入 42，再用原生客户端核对三条记录。测试结束清理本次临时数据库、匿名卷和网络。
+- `private-npm` 和 `private-pip` 使用临时 npm 与 Python Simple API 仓库。验证匿名读取返回 401，使用 BuildKit 临时配置且关闭缓存后，实际请求元数据和 tarball 或 wheel。检查运行时导入、应用响应、导出镜像配置及逐层凭据残留。一次性凭据仅用于本地测试仓库，无需提供真实账号。
+- `maven-modules` 从包含五个 POM 的项目选择嵌套订单服务和上游共享库，执行 JUnit 并运行 Spring Boot。 `npm-workspaces` 先编译共享包，再构建 API。兄弟应用的构建脚本故意报错，执行到它就不能通过。
 
 核心十例使用 Node 22 Alpine、Python 3.12 slim、Go 1.22 Alpine 和 nginx Alpine。四个变体用例还需访问 npm、Alpine 和 PyPI。六个扩展用例覆盖五种新增模板。样例不含 Dockerfile，仅指定端口及必要的测试命令，构建使用 Docker Official Images 的公共 ECR 仓库与 Microsoft Container Registry，Maven 还需下载构建插件。验收会核对语言、自动生成标记与测试阶段。各自的具体标签见 `fixtures.mjs`、`extended.mjs` 与自动模板。
 

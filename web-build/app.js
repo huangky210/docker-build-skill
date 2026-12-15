@@ -34,11 +34,11 @@ async function api(path, options = {}) {
 // ---------------------------------------------------------------- 扫描
 function setBusy(value) {
   busy = value;
-  for (const selector of ['#source', '#scan', '#upload', '#service', '#plan-list', '#env-file', '#revert', '#build']) {
+  for (const selector of ['#source', '#scan', '#upload', '#service', '#module', '#plan-list', '#env-file', '#network', '#build-secret', '#revert', '#build']) {
     $(selector).disabled = value;
   }
   $('#decide-actions').querySelectorAll('button').forEach((button) => { button.disabled = value; });
-  if (!busy && plan && !plan.needsService) refreshForm();
+  if (!busy && plan && !plan.needsService && (!plan.modules?.length || plan.module)) refreshForm();
   else $('#build').disabled = true;
 }
 
@@ -46,6 +46,9 @@ function clearPlan() {
   plan = null;
   editBase = null;
   $('#env-file').value = '';
+  $('#network').value = '';
+  $('#build-secret').value = '';
+  $('#module-row').classList.add('hidden');
   $('#step-confirm').classList.add('hidden');
   $('#service-row').classList.add('hidden');
   $('#plan-list').innerHTML = '';
@@ -65,7 +68,7 @@ async function dropUpload() {
   clearUpload();
 }
 
-async function scan(service) {
+async function scan(service, module) {
   if (busy) return;
   const typed = $('#source').value.trim();
   const value = typed || uploaded?.path;
@@ -77,7 +80,7 @@ async function scan(service) {
   try {
     if (typed && typed !== uploaded?.path) await dropUpload();
     $('#scan-hint').textContent = '扫描中…';
-    const result = await api('/api/plan', { method: 'POST', body: { path: value, service } });
+    const result = await api('/api/plan', { method: 'POST', body: { path: value, service, module } });
     source = value;
     plan = result.plan;
     initialBlockers = result.blockers || [];
@@ -92,6 +95,18 @@ async function scan(service) {
       $('#scan-hint').textContent = `发现 ${choices.length} 个服务。选择要构建的目录后，页面会重新扫描。`;
       return;
     }
+    const modules = plan.modules || [];
+    const targetModule = $('#module');
+    targetModule.innerHTML = '';
+    $('#module-row').classList.toggle('hidden', !modules.length);
+    if (!plan.module) targetModule.add(new Option('请选择目标模块', '', true, true));
+    for (const dir of modules) targetModule.add(new Option(dir, dir));
+    targetModule.value = plan.module || '';
+    if (modules.length && !plan.module) {
+      $('#scan-hint').textContent = '请选择目标模块。构建会保留共同根目录和共享依赖。';
+      return;
+    }
+    $('#secret-row').classList.toggle('hidden', plan.hasDockerfile || !['node', 'python', 'java'].includes(plan.stack));
     renderPlan(plan);
     const cov = plan.coverage;
     const covText = cov ? ` · 扫描 ${cov.scannedFiles} 个文件${cov.unparsed?.length ? ` · ${cov.unparsed.length} 项未解析` : ''}` : '';
@@ -351,7 +366,9 @@ async function build() {
     return;
   }
   if ($('#build').disabled) return;
-  const body = { path: source, service: plan.service, overrides, envFile: $('#env-file').value.trim() };
+  const config = $('#build-secret').value.trim();
+  const body = { path: source, service: plan.service, module: plan.module, overrides, envFile: $('#env-file').value.trim(),
+    network: $('#network').value.trim() || undefined, buildSecrets: config ? [config] : [] };
   await submit('/api/build', body);
 }
 
@@ -523,6 +540,7 @@ async function cancel() {
 }
 
 $('#scan').onclick = () => scan();
+$('#module').onchange = () => scan(plan?.service, $('#module').value || undefined);
 $('#service').onchange = () => scan($('#service').value);
 $('#plan-list').oninput = refreshForm;
 $('#source').onkeydown = (event) => { if (event.key === 'Enter') scan(); };

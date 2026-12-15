@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import assert from 'node:assert/strict';
+import { integrations, integrationProof } from './integrations.mjs';
 import { core, variants } from './fixtures.mjs';
 import { extended } from './extended.mjs';
 import { frameworks, frameworkProof } from './frameworks.mjs';
@@ -22,10 +23,11 @@ async function exec(command, args, timeout = 180000) {
 const docker = (...args) => exec('docker', args);
 const startedAt = new Date().toISOString();
 const platform = process.env.TC_TEST_PLATFORM || await docker('version','--format','{{.Server.Os}}/{{.Server.Arch}}');
-const all = { ...core, ...extended, ...variants, ...frameworks };
+const all = { ...core, ...extended, ...variants, ...frameworks, ...integrations };
 const requested = process.argv.slice(2);
 const groups = {
   '--all': Object.keys(all),
+  '--integrations': Object.keys(integrations),
   '--extended': Object.keys(extended),
   '--variants': Object.keys(variants),
   '--frameworks': Object.keys(frameworks),
@@ -43,6 +45,12 @@ async function runCli(args, code = 0) {
     return JSON.parse(stdout);
   } catch (error) {
     if (code && error.code === code) return JSON.parse(error.stdout);
+    // The command can include local paths. Keep fixture credentials out of failures.
+    if (args.includes('--build-secret') || args.includes('--runtime-env-file')) {
+      let phase;
+      try { phase = JSON.parse(error.stdout).failedAt; } catch {}
+      throw new Error('Integration CLI exited ' + error.code + ' during ' + (phase || 'input validation'));
+    }
     throw new Error((error.stderr || error.message).slice(-2200));
   }
 }
@@ -55,7 +63,7 @@ async function verify(name, data) {
   const src = path.join(dir,'src');
   const archive = path.join(dir,'image.tar');
   const start = Date.now();
-  let launched = false;
+  let launched = false, external;
   try {
     for (const [file, content] of Object.entries(files)) {
       const target = path.join(src, file);
@@ -71,14 +79,21 @@ async function verify(name, data) {
       assert.equal(pending.needsService,true);
     }
     const common = ['build',source,'--json','--tag',tag,'--platform',platform,...args];
+    external = await data.setup?.({ dir, id, src, docker, platform, exec, runCli, common });
+    common.push(...(external?.args || []));
     const plan = await runCli([...common,'--dry-run']);
+    if (args.includes('--module')) {
+      assert.equal(plan.module, args[args.indexOf('--module') + 1]);
+      assert.ok(plan.modules.length > 1 && plan.modules.includes(plan.module));
+      assert.equal(plan.service, '.');
+    }
     assert.equal(plan.needsService,false);
     assert.equal(plan.executable,true,JSON.stringify(plan.blockers));
     if (data.autoStack) {
       assert.equal(plan.stack, data.autoStack);
       assert.equal(plan.hasDockerfile, false);
       assert.deepEqual(plan.edited.filter((key) => !['port','tag','platform','testCommand'].includes(key)), []);
-      assert.ok(args.length % 2 === 0 && args.every((arg, i) => i % 2 === 1 || ['--port','--test'].includes(arg)),
+      assert.ok(args.length % 2 === 0 && args.every((arg, i) => i % 2 === 1 || ['--port','--test','--module'].includes(arg)),
         'unexpected fixture overrides');
       assert.ok(!Object.keys(files).some((file) => /(^|\/)Dockerfile$/i.test(file)));
       for (const key of ['baseImage', 'startCommand', 'testCommand']) {
@@ -125,7 +140,7 @@ async function verify(name, data) {
     await docker('load','--input',archive);
     const restored = await docker('image','inspect','--format','{{.Id}}|{{.Os}}/{{.Architecture}}',tag);
     assert.equal(restored,result.imageId + '|' + platform);
-    await docker('run','--pull=never','--platform',platform,'--name',id,'-d','-p','127.0.0.1::'+port,tag);
+    await docker('run','--pull=never','--platform',platform,'--name',id,'-d','-p','127.0.0.1::'+port,...(external?.runArgs || []),tag);
     launched = true;
     const mapping = await docker('port',id,port+'/tcp');
     assert.match(mapping,/^127\.0\.0\.1:\d+$/);
@@ -139,12 +154,23 @@ async function verify(name, data) {
       } catch { await sleep(250); }
     }
     assert.deepEqual(observed,[200,answer]);
+    if (Object.hasOwn(integrations, name)) {
+      const marker = external ? await external.verify({ result, plan, record, archive, tag }) : result.test.tail;
+      record.proof = integrationProof(name, marker);
+      record.startCommand = startCommand;
+      if (plan.module) record.module = plan.module;
+    }
     return { ...record, tarBytes: result.export.sizeBytes, sha256, restored: true, sameImage: true,
       request: 'GET /answer', response: observed, elapsedMs: Date.now() - start };
   } finally {
-    if (launched) await docker('rm','-f',id);
-    if (await docker('image','ls','--quiet','--filter','reference='+tag)) await docker('image','rm',tag);
-    await rm(dir,{recursive:true,force:true});
+    try {
+      try { if (launched) await docker('rm','-f',id); }
+      finally { await external?.cleanup(); }
+    } finally {
+      try {
+        if (await docker('image','ls','--quiet','--filter','reference='+tag)) await docker('image','rm',tag);
+      } finally { await rm(dir,{recursive:true,force:true}); }
+    }
   }
 }
 for (const name of new Set(names)) {

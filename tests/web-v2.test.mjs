@@ -198,3 +198,30 @@ test('Web shutdown 可重复执行，并清理未构建的上传文件', async (
   await Promise.all([shutdown(), shutdown()]);
   assert.equal(existsSync(path), false);
 });
+
+test('Web 模块选择和网络、构建配置在重试时保留，凭据不进入页面报告', async (t) => {
+  const calls = [];
+  const { root, dir, api, wait } = await fixture(t, async ({ plan, network, secrets }) => {
+    calls.push([plan.module, network, secrets.map((s) => s.id)]);
+    return calls.length === 1 ? fail : pass;
+  });
+  await writeFile(join(dir, 'package.json'), JSON.stringify({ private: true, workspaces: ['apps/*'] }));
+  for (const name of ['one', 'two']) {
+    const folder = join(dir, 'apps', name);
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, 'package.json'), JSON.stringify({ name, scripts: { start: 'node index.js' } }));
+  }
+  const key = join(root, 'private-npm-config');
+  await writeFile(key, 'FAKE_CONFIGURATION');
+  const pending = await api('plan', { path: dir });
+  assert.deepEqual(pending.plan.modules, ['apps/one', 'apps/two']);
+  const body = { path: dir, module: 'apps/two', network: 'data-net', buildSecrets: ['npmrc=' + key] };
+  assert.equal((await api('plan', body)).plan.module, 'apps/two');
+  await api('build', { ...body, network: 'host' }, 400);
+  const { jobId } = await api('build', body, 202);
+  const first = await wait(jobId, 'failed');
+  assert.doesNotMatch(JSON.stringify(first), /private-npm-config|FAKE_CONFIGURATION/);
+  const retry = await api('jobs/' + jobId + '/decide', { action: 'retry' }, 202);
+  await wait(retry.jobId, 'done');
+  assert.deepEqual(calls, Array(2).fill(['apps/two', 'data-net', ['npmrc']]));
+});

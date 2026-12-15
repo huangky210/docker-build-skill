@@ -1,6 +1,7 @@
 // 执行打镜像：构建 → 起容器 → 冒烟 → 跑测试 → 出报告。
 // 全程只读用户源码（复制到临时上下文），不往用户目录写任何东西。
 import path from 'node:path';
+import { runtimeNetwork, runtimeRedactor } from './inputs.mjs';
 import net from 'node:net';
 import { runCommand as run } from '../runtime.mjs';
 import { randomUUID } from 'node:crypto';
@@ -138,7 +139,13 @@ export async function buildImage(options) {
   }
 }
 
-async function executeBuild({ plan, onLog = () => {}, envFile = null, skipSmoke = false, noCache = false, signal }) {
+async function executeBuild({ plan, onLog = () => {}, envFile = null, network = null, secrets = [], skipSmoke = false, noCache = false, signal }) {
+  const TRANSIENT = /failed to do request|unexpected EOF|i\/o timeout|TLS handshake timeout|connection reset|429 Too Many Requests|502 Bad Gateway|503 Service Unavailable/i;
+  const redact = await runtimeRedactor(envFile);
+  const runtimeArgs = [];
+  if (runtimeNetwork(network)) runtimeArgs.push('--network', network);
+  if (envFile) runtimeArgs.push('--env-file', envFile);
+  const secretArgs = secrets.flatMap(({ id, file }) => ['--secret', 'id=' + id + ',src=' + file]);
   const checkedRun = async (args, timeoutMs) => {
     signal.throwIfAborted();
     let child;
@@ -148,6 +155,13 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, skipSmoke 
         active.child = value;
       } });
       signal.throwIfAborted();
+      // Installers can echo credentials on failure. Keep their raw output out
+      // of the CLI, SSE log and report, even for the second build target.
+      if (args[0] === 'build') result.transient = TRANSIENT.test(result.tail || '');
+      if (args[0] === 'run' && args.includes('--env-file')) result.tail = redact(result.tail || '');
+      if (secrets.length && args[0] === 'build') {
+        result.tail = result.code === 0 ? '' : '私有依赖构建失败，已隐藏构建日志。请核对 BuildKit、仓库连接、凭据权限和依赖版本。';
+      }
       return result;
     } finally {
       if (active.child === child) active.child = null;
@@ -170,12 +184,12 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, skipSmoke 
   if (plan.hasDockerfile) {
     log('用源码里已有的 Dockerfile');
   } else {
-    dockerfileText = renderDockerfile(plan, { lockfiles: await detectLockfiles(buildRoot) });
+    dockerfileText = renderDockerfile(plan, { lockfiles: await detectLockfiles(buildRoot), secretIds: secrets.map((s) => s.id) });
     log(`源码里没有 Dockerfile，按扫描结果生成一个${plan.stackRoot ? `（构建子目录 ${plan.stackRoot}）` : ''}`);
     report.dockerfile = dockerfileText;
   }
   signal.throwIfAborted();
-  const staged = await stageContext({ sourceDir: buildRoot, dockerfileText, envFile, excludeDirs: plan.excludeDirs });
+  const staged = await stageContext({ sourceDir: buildRoot, dockerfileText, envFile, secretFiles: secrets.map((s) => s.file), excludeDirs: plan.excludeDirs });
   report.notes = [...(plan.notes || []), ...(staged.notes || [])];
   for (const note of staged.notes || []) log(note);
   step('准备上下文', 'ok', plan.hasDockerfile ? '沿用源码里的 Dockerfile' : '自动生成 Dockerfile');
@@ -185,11 +199,10 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, skipSmoke 
     // ② 构建
     log(`docker build → ${tag}（${platform}）`);
     const buildStarted = Date.now();
-    const buildArgs = ['build', '--platform', platform, ...(noCache ? ['--no-cache'] : []), '-f', staged.dockerfilePath, '-t', tag, staged.context];
+    const buildArgs = ['build', '--platform', platform, ...secretArgs, ...(noCache ? ['--no-cache'] : []), '-f', staged.dockerfilePath, '-t', tag, staged.context];
     let buildResult = await checkedRun(buildArgs, 3600_000);
     // 拉基础镜像偶发网络抖动（registry EOF / timeout / 429）：自动重试一次，避免一次抖动就整轮失败
-    const TRANSIENT = /failed to do request|unexpected EOF|i\/o timeout|TLS handshake timeout|connection reset|429 Too Many Requests|502 Bad Gateway|503 Service Unavailable/i;
-    if (buildResult.code !== 0 && !noCache && TRANSIENT.test(buildResult.tail || '')) {
+    if (buildResult.code !== 0 && !noCache && buildResult.transient) {
       log('拉取基础镜像时网络抖动，2 秒后自动重试一次 docker build…');
       await sleep(2000);
       buildResult = await checkedRun(buildArgs, 3600_000);
@@ -228,15 +241,15 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, skipSmoke 
     // 不加 --rm：容器如果启动即退出，日志还要留着给人看。
     // 清理统一放在 finally 里。
     const runArgs = ['run', '-d', '--name', container, '-p', `127.0.0.1:${hostPort}:${port}`];
-    // 运行时环境变量：只在冒烟容器里注入，绝不写进镜像
-    if (envFile) runArgs.push('--env-file', envFile);
+    // 只为冒烟和测试容器指定网络与 env 文件。
+    runArgs.push(...runtimeArgs);
     try {
       const launched = await checkedRun([...runArgs, '--platform', platform, imageId], 120000);
       if (launched.code !== 0) {
         step('冒烟检查', 'failed', '容器启动失败');
         return { ...report, ok: false, failedAt: 'smoke', containerLog: launched.tail,
           smoke: { ok: false, target: healthPath || `tcp:${port}`, detail: 'docker run 失败' },
-          nextSteps: ['检查容器入口、运行参数和端口映射后重试'] };
+          nextSteps: [network ? '确认 --network 指定的 Docker 网络存在，再检查容器入口与端口映射' : '检查容器入口、运行参数和端口映射后重试'] };
       }
       const readState = async () => {
         signal.throwIfAborted();
@@ -245,7 +258,7 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, skipSmoke 
         if (state.code !== 0) state = await checkedRun(args, 30000);
         if (state.code !== 0) return null;
         const [status, exitCode, stateError] = String(state.tail || '').trim().split('|');
-        return { status, exitCode: Number(exitCode), error: stateError || null };
+        return { status, exitCode: Number(exitCode), error: stateError ? redact(stateError) : null };
       };
       // 容器里是否真的有进程在监听这个端口：读容器网络命名空间里的 /proc/net/tcp。
       // 首选 docker exec（不额外起容器）；exec 不可用时用「同镜像 + 共享网络命名空间」的临时容器读，
@@ -322,7 +335,8 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, skipSmoke 
         const exitCode = stateNow ? stateNow.exitCode : -1;
         const exited = probe.exited || status === 'exited' || status === 'dead';
         const logs = await run({ command: 'docker', args: ['logs', '--tail', '200', container], tailLines: 201, timeoutMs: 30000 }).catch(() => ({ tail: '' }));
-        report.containerLog = smokeLogExcerpt(logs.tail || '');
+        logs.tail = redact(logs.tail || '');
+        report.containerLog = smokeLogExcerpt(logs.tail);
         report.containerState = stateNow;
         if (exited) {
           step('冒烟检查', 'failed', `容器启动后立即退出（退出码 ${exitCode}）`);
@@ -386,7 +400,7 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, skipSmoke 
       try {
         if (builder) {
           active.testImage = testImage;
-          const built = await checkedRun(['build', '--platform', platform, ...(noCache ? ['--no-cache'] : []), '--target', 'build',
+          const built = await checkedRun(['build', '--platform', platform, ...secretArgs, ...(noCache ? ['--no-cache'] : []), '--target', 'build',
             '-f', staged.dockerfilePath, '-t', testImage, staged.context], 3600_000);
           if (built.code !== 0) {
             step('运行测试', 'failed', '准备 build 测试阶段失败');
@@ -396,7 +410,7 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, skipSmoke 
         }
         active.container = name;
         const args = ['run', '--rm', '--name', name, '--platform', platform, '--entrypoint', 'sh'];
-        if (envFile) args.push('--env-file', envFile);
+        args.push(...runtimeArgs);
         testResult = await checkedRun([...args, testImage, '-c', testCommand], 1800_000);
       } finally {
         if (active.container === name && (!testResult || testResult.killed || testResult.code === null)) {

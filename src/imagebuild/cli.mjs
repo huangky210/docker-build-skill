@@ -9,6 +9,7 @@ import path from 'node:path';
 import { docker } from '../runtime.mjs';
 import { prepareSource, scanSource } from './scan.mjs';
 import { buildPlan, validatePlan, renderPlan, FIELDS } from './plan.mjs';
+import { buildInputs } from './inputs.mjs';
 import { buildImage, renderReport, abortBuild } from './build.mjs';
 
 const C = {
@@ -237,7 +238,7 @@ export async function cmdBuild({ input, options = {}, io = {} }) {
     signal.throwIfAborted();
     write(paint(C.bold, '扫描源码'));
     const dryRun = Boolean(options.dryRun || options['dry-run']);
-    let scan = await scanSource(source.dir, { service: options.service });
+    let scan = await scanSource(source.dir, { service: options.service, module: options.module });
     if (interactive && !dryRun && scan.needsService) {
       rl = terminal();
       const entries = scan.services;
@@ -245,9 +246,17 @@ export async function cmdBuild({ input, options = {}, io = {} }) {
       entries.forEach((service, i) => write(`  ${i + 1}) ${service}`));
       const pick = await promptValue(rl, '  服务编号或目录 > ');
       const service = entries[Number(pick) - 1] || pick;
-      if (service) scan = await scanSource(source.dir, { service });
+      if (service) scan = await scanSource(source.dir, { service, module: options.module });
     }
     signal.throwIfAborted();
+    if (interactive && !dryRun && scan.modules.length > 1 && !scan.module) {
+      rl ??= terminal();
+      write('选择运行模块（保留共同根目录和共享包）');
+      scan.modules.forEach((name, i) => write('  ' + (i + 1) + ') ' + name));
+      const pick = await promptValue(rl, '  模块编号或目录 > ');
+      const module = scan.modules[Number(pick) - 1] || pick;
+      if (module) scan = await scanSource(source.dir, { service: scan.service, module });
+    }
     if (!scan.needsService && scan.stack === 'unknown' && !scan.hasDockerfile) {
       write(paint(C.amber, '⚠ 没有识别出可构建的项目清单或服务入口'));
       write(paint(C.dim, '  可以继续，但需要用 --base 和 --start 明确指定基础镜像与启动命令'));
@@ -265,7 +274,11 @@ export async function cmdBuild({ input, options = {}, io = {} }) {
     write(renderPlan(plan, { color }));
 
     // ③ 确认
-    const choices = { services: plan.services, service: plan.service, needsService: plan.needsService };
+    let inputs = await buildInputs(plan, options.network, options['build-secret']);
+    if (inputs.network) write('冒烟与测试网络：' + inputs.network);
+    if (inputs.secrets.length) write('临时挂载构建配置：' + inputs.secrets.map((s) => s.id).join('、'));
+    const choices = { services: plan.services, service: plan.service, needsService: plan.needsService,
+      module: plan.module, modules: plan.modules, network: inputs.network, buildSecrets: inputs.secrets.map((s) => s.id) };
     const blockers = validatePlan(plan);
     if (dryRun) {
       const invalid = validatePlan(plan, { allowMissing: true });
@@ -346,13 +359,15 @@ export async function cmdBuild({ input, options = {}, io = {} }) {
         // 新源码可能拥有不同的服务、启动命令与标签。丢弃刚才的交互答案，重新确认。
         rl.close();
         rl = null;
-        const { service, source: original, path: originalPath, ...reset } = options;
+        const { service, module, network, 'build-secret': secrets, 'runtime-env-file': env,
+          'env-file': alias, envFile: previousEnv, source: original, path: originalPath, ...reset } = options;
         reset.set = (reset.set || []).filter((pair) => !/^\s*source\s*=/.test(pair));
         detach();
         return cmdBuild({ input: answers.source.trim(), options: reset, io });
       } else {
         Object.assign(overrides, merged);
         plan = buildPlan({ scan, overrides, sourceLabel: source.archive || source.dir });
+        inputs = await buildInputs(plan, options.network, options['build-secret']);
       }
     }
     const remaining = validatePlan(plan);
@@ -377,7 +392,7 @@ export async function cmdBuild({ input, options = {}, io = {} }) {
     const settings = { skipSmoke: Boolean(options['skip-smoke']), noCache: Boolean(options['no-cache']) };
     const execute = (changes = {}) => {
       Object.assign(settings, changes);
-      return buildImage({ plan, onLog: log, envFile, signal, ...settings });
+      return buildImage({ plan, onLog: log, envFile, signal, ...inputs, ...settings });
     };
     let report = await execute();
 

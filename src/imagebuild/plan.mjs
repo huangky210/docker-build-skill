@@ -206,7 +206,8 @@ export function buildPlan({ scan, overrides = {}, sourceLabel }) {
     needsService: Boolean(scan.needsService),
     excludeDirs: scan.excludeDirs || [],
     stack: scan.stack,
-    templateMeta: scan.templateMeta,
+    templateMeta: scan.templateMeta, manager: scan.manager,
+    module: scan.module || null, modules: scan.modules || [],
     testStage: scan.hasDockerfile ? 'runtime' : scan.stack === 'go' ? 'build' : templates[scan.stack]?.testStage || 'runtime',
     hasDockerfile: scan.hasDockerfile,
     ignoredOverrides,
@@ -251,6 +252,7 @@ export function buildPlan({ scan, overrides = {}, sourceLabel }) {
 export function validatePlan(plan, { allowMissing = false } = {}) {
   const errors = [];
   if (!allowMissing) {
+    if (plan.modules?.length > 1 && !plan.module) errors.push('请用 --module 选择可执行模块（' + plan.modules.join('、') + '）');
     if (plan.needsService) errors.push(`检测到多个服务，请用 --service 选择目录（${plan.services.join('、')}）`);
     for (const item of plan.blockers) errors.push(`${item.label}：没有值，必须提供`);
   }

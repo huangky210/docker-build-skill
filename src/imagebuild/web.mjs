@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { exists } from '../lib/fs.mjs';
 import { prepareSource, scanSource } from './scan.mjs';
 import { buildPlan, validatePlan, PLATFORMS, FIELDS } from './plan.mjs';
+import { buildInputs, runtimeNetwork } from './inputs.mjs';
 import { buildImage, abortBuild } from './build.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -111,7 +112,7 @@ function planPayload(plan) {
     coverage: plan.coverage || null,
     stackRoot: plan.stackRoot || '',
     pythonServer: plan.pythonServer || null,
-    service: plan.service || null,
+    service: plan.service || null, module: plan.module, modules: plan.modules,
     services: plan.services || [],
     needsService: Boolean(plan.needsService),
   };
@@ -165,7 +166,7 @@ function finish(job, status, report) {
 }
 
 async function runJob(job, build) {
-  const { path: sourcePath, service, overrides, envFile, skipSmoke, noCache } = job.options;
+  const { path: sourcePath, service, module, overrides, envFile, skipSmoke, noCache } = job.options;
   const { signal } = job.controller;
   let prepared, report;
   let status = 'failed';
@@ -173,7 +174,7 @@ async function runJob(job, build) {
   try {
     prepared = await prepareSource(sourcePath, { signal });
     signal.throwIfAborted();
-    const scan = await scanSource(prepared.dir, { service });
+    const scan = await scanSource(prepared.dir, { service, module });
     signal.throwIfAborted();
     const plan = buildPlan({ scan, overrides, sourceLabel: prepared.archive || sourcePath });
     job.plan = planPayload(plan);
@@ -186,7 +187,10 @@ async function runJob(job, build) {
       if (plan.ignoredOverrides?.length) pushLog(job, `以下修改不会生效：${plan.ignoredOverrides.join('、')}`);
       if (noCache) pushLog(job, '无缓存构建（--no-cache）');
       pushLog(job, `开始构建 → ${plan.value('tag')}（${plan.value('platform')}）`);
-      report = await build({ plan, envFile, skipSmoke, noCache, signal, onLog: (line) => pushLog(job, line) });
+      const inputs = await buildInputs(plan, job.options.network, job.options.buildSecrets);
+      if (inputs.network) pushLog(job, '冒烟与测试网络：' + inputs.network);
+      if (inputs.secrets.length) pushLog(job, '临时挂载构建配置：' + inputs.secrets.map((s) => s.id).join('、'));
+      report = await build({ plan, ...inputs, envFile, skipSmoke, noCache, signal, onLog: (line) => pushLog(job, line) });
       status = report.ok ? 'done' : 'failed';
     }
   } catch (error) {
@@ -253,7 +257,8 @@ function sourceOptions(body) {
     throw jsonError('源码路径已修改，请先按新路径重新扫描并确认计划');
   }
   if (body.service != null && typeof body.service !== 'string') throw jsonError('服务目录必须为相对路径');
-  return { path: source, service: body.service?.trim() || undefined, overrides: overridesFrom(body) };
+  if (body.module != null && typeof body.module !== 'string') throw jsonError('模块必须为相对目录');
+  return { path: source, service: body.service?.trim() || undefined, module: body.module?.trim() || undefined, overrides: overridesFrom(body) };
 }
 
 function json(res, status, payload) {
@@ -328,10 +333,10 @@ export function createBuildServer({ build = buildImage, abort = abortBuild } = {
 
       // 扫描只读，服务切换时丢弃上一份计划的人工覆盖。
       if (req.method === 'POST' && url.pathname === '/api/plan') {
-        const { path: sourcePath, service, overrides } = sourceOptions(await readBody(req));
+        const { path: sourcePath, service, module, overrides } = sourceOptions(await readBody(req));
         const prepared = await prepareSource(sourcePath);
         try {
-          const scan = await scanSource(prepared.dir, { service });
+          const scan = await scanSource(prepared.dir, { service, module });
           const plan = buildPlan({ scan, overrides, sourceLabel: prepared.archive || sourcePath });
           return json(res, 200, { ok: true, plan: planPayload(plan), blockers: validatePlan(plan) });
         } finally {
@@ -344,7 +349,7 @@ export function createBuildServer({ build = buildImage, abort = abortBuild } = {
         const options = sourceOptions(body);
         if (options.overrides.platform && !PLATFORMS.includes(options.overrides.platform)) return json(res, 400, { error: `平台只能是 ${PLATFORMS.join(' / ')}` });
         return await enqueue(owner, build, res, {
-          ...options, envFile: String(body.envFile || '').trim() || null,
+          ...options, network: runtimeNetwork(body.network), buildSecrets: body.buildSecrets, envFile: String(body.envFile || '').trim() || null,
           skipSmoke: body.skipSmoke === true, noCache: body.noCache === true,
         });
       }
@@ -392,6 +397,7 @@ export function createBuildServer({ build = buildImage, abort = abortBuild } = {
           // 从上次实际提交的参数重建，避免推断依赖变成人工清单。
           const options = { ...job.options, overrides: { ...job.options.overrides } };
           if (job.plan?.service) options.service = job.plan.service;
+          if (job.plan?.module) options.module = job.plan.module;
           const health = job.plan?.items.find((item) => item.key === 'healthPath');
           if (health) options.overrides.healthPath = health.value ?? '';
           if (decision === 'retry-health') {
@@ -412,7 +418,7 @@ export function createBuildServer({ build = buildImage, abort = abortBuild } = {
       return json(res, 404, { error: 'not found' });
     } catch (error) {
       const message = String(error.message || error);
-      const badInput = /路径不存在|不是目录|解压失败|需要代码目录|未找到服务|服务目录|--service/.test(message);
+      const badInput = /路径不存在|不是目录|解压失败|需要代码目录|未找到服务|服务目录|--service|--module|--network|workspace/.test(message);
       return json(res, error.statusCode || (badInput ? 400 : 500), { error: message });
     }
   });

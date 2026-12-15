@@ -2,12 +2,13 @@
 // non-sensitive results from these synthetic fixtures even if one case failed.
 import { appendFile, readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
+import { integrations, integrationProof } from './integrations.mjs';
 import { core, variants } from './fixtures.mjs';
 import { extended } from './extended.mjs';
 import { frameworks, frameworkProof } from './frameworks.mjs';
 
 const env = process.env;
-const fixtures = env.GITHUB_EVENT_NAME === 'pull_request' ? core : { ...core, ...extended, ...variants, ...frameworks };
+const fixtures = env.GITHUB_EVENT_NAME === 'pull_request' ? core : { ...core, ...extended, ...variants, ...frameworks, ...integrations };
 const expected = Object.keys(fixtures);
 const platform = env.TC_TEST_PLATFORM || 'linux/amd64';
 const report = JSON.parse(await readFile(env.TC_REPORT || 'acceptance.json', 'utf8'));
@@ -23,7 +24,7 @@ for (const name of expected) {
   const f = fixtures[name];
   try {
     assert.ok(r, 'Missing result');
-    assert.equal(r.ok, true, r.error);
+    if (!r.ok) throw new Error(r.error || 'Image verification failed');
     assert.equal(r.platform, platform);
     assert.match(r.imageId, /^sha256:[a-f0-9]{64}$/);
     assert.equal(r.smoke, 'HTTP 200');
@@ -42,6 +43,10 @@ for (const name of expected) {
       assert.equal(r.proof, marker);
       assert.ok(r.generated && !r.dockerfile);
     }
+    if (Object.hasOwn(integrations, name)) {
+      assert.equal(integrationProof(name, r.proof), r.proof);
+      if (f.args.includes('--module')) assert.equal(r.module, f.args[f.args.indexOf('--module') + 1]);
+    }
     if (f.negative) {
       assert.equal(r.expectedFailure, 'test');
       assert.ok(r.testExit > 0 && !r.exported && r.preservedTag);
@@ -55,7 +60,7 @@ for (const name of expected) {
     rows.push('| ' + [name, r.testStage, r.testExit, r.smoke, result, r.imageId.slice(7,19)].join(' | ') + ' |');
     // Publish only the allowlisted assertion marker, never raw output or headers.
     const { name: id, stack, generated, dockerfileSha256, imageId, testStage, testExit, smoke, sha256, response, sameImage, expectedFailure, preservedTag, exported } = r;
-    results.push({ name: id, ...(r.proof && { proof: r.proof, startCommand: r.startCommand, command: r.command }), stack, generated, dockerfileSha256, imageId, testStage, testExit, smoke, sha256, response, sameImage, expectedFailure, preservedTag, exported });
+    results.push({ name: id, ...(r.proof && { proof: r.proof, module: r.module, startCommand: r.startCommand, command: r.command }), stack, generated, dockerfileSha256, imageId, testStage, testExit, smoke, sha256, response, sameImage, expectedFailure, preservedTag, exported });
   } catch (error) {
     failed.push(name);
     rows.push('| ' + name + ' | — | — | — | failed | — |');

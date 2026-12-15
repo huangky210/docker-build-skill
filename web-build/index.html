@@ -30,6 +30,10 @@
           <label for="service">构建服务</label>
           <select id="service"></select>
         </div>
+        <div class="row hidden" id="module-row">
+          <label for="module">运行模块</label>
+          <select id="module"></select>
+        </div>
         <p class="hint" id="scan-hint" role="status">只读扫描，不会构建。</p>
       </section>
 
@@ -41,6 +45,14 @@
         <div class="row env-row">
           <label for="env-file">运行时 env 文件</label>
           <input id="env-file" placeholder="可选，填本机文件路径，不要粘贴密钥" autocomplete="off" />
+        </div>
+        <div class="row env-row">
+          <label for="network">Docker 网络</label>
+          <input id="network" placeholder="可选，数据库所在的已有网络名称，仅用于冒烟和测试" autocomplete="off" />
+        </div>
+        <div class="row env-row" id="secret-row">
+          <label for="build-secret">私有依赖配置</label>
+          <input id="build-secret" placeholder="例如 npmrc=/外部目录/配置文件，只填路径，不粘贴凭据" autocomplete="off" />
         </div>
         <div class="row actions">
           <button id="revert" class="ghost">还原扫描值</button>

@@ -1,3 +1,5 @@
+import { mavenChildren, pomText } from './maven.mjs';
+import { npmWorkspace } from './workspaces.mjs';
 import { templates } from './templates.mjs';
 // 扫描源码，产出打镜像所需的全部事实。
 //
@@ -69,12 +71,25 @@ async function serviceRoots(root) {
       for (const file of names) folders.get(parent).add(leaf + '/' + file);
     }
   }
+  // A declared reactor member can also have e.g. a frontend package.json.
+  // Keep its POM in the parent context even when it has its own start script.
+  const mavenMembers = new Set();
+  for (const [dir, entries] of folders) {
+    if (!entries.has('pom.xml') || entries.has('Dockerfile')) continue;
+    const xml = pomText(await readFile(path.join(root, dir, 'pom.xml'), 'utf8'));
+    if (!/<packaging>\s*pom\s*<\/packaging>/.test(xml)) continue;
+    // Unsupported dynamic paths are rejected when that reactor is selected.
+    let members;
+    try { members = mavenChildren(xml); } catch { continue; }
+    for (const member of members) mavenMembers.add(path.posix.join(dir, member));
+  }
   const roots = [];
   const nodeWorkspaces = new Set();
   const nestedUnder = (parents, dir) => parents.some((parent) => parent === '.' || dir.startsWith(parent + '/'));
   const candidates = [...folders.keys()].sort((a, b) => a === '.' ? -1 : b === '.' ? 1 : a.localeCompare(b));
   for (const dir of candidates) {
     const names = folders.get(dir);
+    if (mavenMembers.has(dir) && names.has('pom.xml')) continue;
     const nested = nestedUnder(roots.filter((parent) => !nodeWorkspaces.has(parent)), dir);
     const standalone = !nested && (dirsWithManifests.has(dir) || names.has('index.html') ||
       [...PYTHON_ENTRIES, ...templates.ruby.markers, ...templates.php.markers].some((f) => names.has(f)) ||
@@ -105,8 +120,11 @@ async function serviceRoots(root) {
   return { services: roots.length ? roots : ['.'], truncated };
 }
 
-async function selectService(root, service) {
-  const { services, truncated } = await serviceRoots(root);
+async function selectService(root, service, workspace) {
+  let { services, truncated } = await serviceRoots(root);
+  if (workspace) {
+    services = ['.', ...services.filter((dir) => dir !== '.' && !workspace.members.includes(dir))];
+  }
   if (service !== undefined && service !== null && typeof service !== 'string') throw new Error('服务名必须是相对目录');
   const selected = service?.trim().replace(/\\/g, '/').replace(/\/$/, '').replace(/^\.\//, '');
   if (service?.trim() && (!selected || !services.includes(selected))) {
@@ -284,13 +302,16 @@ function backendSummary(primaryStack, analysis) {
  * @param {string} sourceDir 代码目录（已解包的）
  * @param {{service?: string}} [options] 相对服务目录，根目录为点号
  */
-export async function scanSource(sourceDir, { service } = {}) {
+export async function scanSource(sourceDir, { service, module } = {}) {
   const info = await stat(sourceDir).catch(() => null);
   if (!info?.isDirectory()) throw new Error(`不是目录：${sourceDir}`);
 
   const facts = {};
   const notes = [];
-  const selection = await selectService(sourceDir, service);
+  const atRoot = !service || service === '.' || service === './';
+  const workspace = atRoot && !await exists(path.join(sourceDir, 'Dockerfile')) && !await exists(path.join(sourceDir, 'pom.xml'))
+    ? await npmWorkspace(sourceDir, module) : null;
+  const selection = await selectService(sourceDir, service || (module && workspace ? '.' : undefined), workspace);
   const { stackRoot, services, needsService, excludeDirs } = selection;
   const stackDir = path.join(sourceDir, stackRoot);
   const analysis = await analyzeProject(stackDir, { excludeDirs });
@@ -319,7 +340,25 @@ export async function scanSource(sourceDir, { service } = {}) {
 
   const stackId = facts.stack.value;
   const stack = STACKS[stackId];
-  const inspected = stack ? await stack.inspect(stackDir, analysis, excludeDirs) : {};
+  if (module !== undefined && (hasDockerfile || !needsService && stackId !== 'java' && !(workspace && stackId === 'node'))) {
+    throw new Error('--module 仅适用于自动生成的 Maven 或 npm workspaces 项目');
+  }
+  const inspected = stack ? await stack.inspect(stackDir, analysis, excludeDirs, { module }) : {};
+  if (workspace && stackId === 'node') {
+    Object.assign(inspected, workspace, { startFrom: 'npm workspace', buildFrom: 'npm workspace', testFrom: 'npm workspace' });
+    notes.push(...workspace.notes);
+  }
+  if (inspected.module) {
+    // Sibling applications often expose a different port or health endpoint.
+    // Analyze before per-path deduplication, including deeply nested packages.
+    const prefix = inspected.module + '/';
+    const target = await analyzeProject(path.join(stackDir, inspected.module), {
+      excludeDirs: excludeDirs.filter((d) => d.startsWith(prefix)).map((d) => d.slice(prefix.length)),
+    });
+    for (const key of ['ports', 'health']) {
+      analysis.signals[key] = target.signals[key].map((i) => ({ ...i, file: prefix + i.file }));
+    }
+  }
 
   // ② 基础镜像
   const templateMeta = !hasDockerfile && templates[stackId] ? inspected : null;
@@ -344,9 +383,9 @@ export async function scanSource(sourceDir, { service } = {}) {
   // ③ 依赖安装 / 编译 / 启动 / 测试
   facts.installCommand = inspected.install ? fact(inspected.install, '锁文件/依赖声明', 'high') : fact(null, '未找到依赖声明', 'low');
   facts.buildCommand = inspected.build ? fact(inspected.build, inspected.buildFrom || '构建脚本', 'medium')
-    : (!templateMeta && analysis.commands.build[0] ? fact(analysis.commands.build[0].value, analysis.commands.build[0].source, 'medium') : fact(null, '没有编译步骤', 'high'));
+    : (!workspace && !templateMeta && analysis.commands.build[0] ? fact(analysis.commands.build[0].value, analysis.commands.build[0].source, 'medium') : fact(null, '没有编译步骤', 'high'));
   facts.startCommand = inspected.start ? fact(inspected.start, inspected.startFrom || '入口文件', 'medium')
-    : (!templateMeta && analysis.commands.start[0] ? fact(analysis.commands.start[0].value, analysis.commands.start[0].source, 'medium') : fact(null, '未能推断启动命令', 'low'));
+    : (!workspace && !templateMeta && analysis.commands.start[0] ? fact(analysis.commands.start[0].value, analysis.commands.start[0].source, 'medium') : fact(null, '未能推断启动命令', 'low'));
   facts.testCommand = inspected.test ? fact(inspected.test, inspected.testFrom || '测试目录', 'medium') : fact(null, '没有测试命令', 'low');
 
   // 使用已有 Dockerfile 时优先展示最终镜像命令，避免把推断的启动脚本当成实际命令。
@@ -433,6 +472,8 @@ export async function scanSource(sourceDir, { service } = {}) {
     sourceDir,
     stack: stackId,
     templateMeta,
+    module: inspected.module || null, modules: inspected.modules || [],
+    manager: inspected.manager,
     stackLabel,
     languages: languageLabels,
     hasDockerfile,
@@ -446,7 +487,7 @@ export async function scanSource(sourceDir, { service } = {}) {
     notes,
     analysis,
     // 顺带给出镜像名建议
-    suggestedTag: suggestedTag({ ...inspected, name: inspected.name || stackRoot }),
+    suggestedTag: suggestedTag({ ...inspected, name: inspected.module || inspected.name || stackRoot }),
   };
 }
 

@@ -7,7 +7,7 @@ tc build ./repo --service services/api --dry-run --json
 tc build ./repo --service services/api --yes --port 9018 --health /health
 ```
 
-工具以选中目录为构建根。单一子服务会自动选中。自动生成 Dockerfile 时，扫描和复制都会排除其他独立服务。若项目依赖服务目录之外的工作区文件、共享包或锁，请在包含这些输入的共同根目录提供 Dockerfile，选择该根目录构建。
+工具以选中目录为构建根。单一子服务会自动选中。自动生成 Dockerfile 时，扫描和复制都会排除其他独立服务。对 Maven 聚合工程和 npm workspaces，直接传共同根并选择模块。其他布局需要跨目录复制时，请核对构建根与上下文。
 
 | 构建根的内容 | 采用的方式 |
 | --- | --- |
@@ -126,3 +126,28 @@ tc build ./java-api --yes --port 8080 --health /health --test 'java -cp classes 
 
 - **自动生成**时，工具跳过常见依赖、缓存和构建产物目录，合并默认规则与项目的 `.dockerignore`，保留用户反向规则顺序。已经跳过的文件无法用 `!` 重新加入。
 - **自有 Dockerfile** 保留 `dist/`、`build/` 等输入和项目原有的忽略文件，由 Docker 按 `Dockerfile.dockerignore` 优先于 `.dockerignore` 的规则处理。缺失的普通本地 `COPY` 输入会产生提示。变量、通配、跨阶段复制和最终忽略规则由 Docker 解析。
+
+## 模块、网络和凭据
+
+先在共同根执行 `tc build . --dry-run --json`。一个可执行模块会自动选中，有多个时从 `modules` 选出目标。Web 可以切换模块。命令行也可在交互模式选编号。切换后核对端口、健康检查和命令。
+
+```sh
+tc build ./shop --module services/orders --dry-run --json
+tc build ./shop --module services/orders --yes --tag orders:check --network app-data --runtime-env-file /secure/test.env
+tc build ./frontend --module apps/api --yes --build-secret npmrc=/secure/npmrc --no-cache
+tc build ./api --yes --build-secret pipconf=/secure/pip.conf
+```
+
+- Maven 扫描静态声明的嵌套模块和常规 Java 主类。用 `-pl <目录> -am` 构建目标和上游模块。JRE 仅接收目标的可执行 Spring Boot JAR 或类与运行依赖。目标或可静态确认的上游有测试时，检查自动测试命令。动态 profile、无法解析的版本关系、非标准布局或 WAR 需要另行核对。
+- npm 从工作区根安装成员依赖，按本地依赖顺序编译共享库与目标，针对选中模块运行测试和启动脚本。镜像包含工作区源码。支持 workspaces 数组或 packages 字段、明确路径与单层 `*`，不展开 `**`、排除式及花括号。此模式不处理 Yarn、pnpm 工作区。
+- 已有 Docker 网络只用于冒烟与测试，不影响镜像构建。独立数据库容器通过网络别名访问，数据库端口无需发布到宿主。远程数据库也可用可达的主机名。使用专用测试账号和隔离库。工具不创建生产数据库，也不负责迁移、备份或编排。成功导出的镜像不保存该网络或环境文件。
+- 私有依赖使用 BuildKit 文件密钥。只提供源码外部的配置路径，安装脚本在挂载步骤中可以读取配置，使用只读短期权限。禁止把真实令牌写入源码、镜像参数、命令或锁文件 URL。认证变化不会自动使缓存失效，验证新凭据时加 `--no-cache`。私有构建隐藏 Docker 构建日志。运行时异常输出会遮盖环境文件中常见敏感变量的直接值，仍须检查自定义输出和编码后的信息。
+
+| 标识 | 临时挂载路径 | 使用步骤 |
+| --- | --- | --- |
+| `npmrc` | `/root/.npmrc` | Node 的 npm 或 pnpm 主安装命令 |
+| `pipconf` | `/etc/pip.conf` | Python 主安装命令，按 pip 配置文件语法提供 |
+| `maven-settings` | `/root/.m2/settings.xml` | Maven 编译与打包 |
+| `gradle-properties` | `/root/.gradle/gradle.properties` | Gradle 编译与打包 |
+
+自动模板假定默认基础镜像和用户。额外的测试容器不会挂载构建密钥，Java 测试若要重新下载私有依赖，须事先在受控构建阶段准备依赖缓存。自动上下文排除 `.npmrc`、`.netrc`、`.pypirc`、`pip.conf`、`pip.ini`、`.m2`、`.gradle` 等本地配置与缓存。检查项目根的 gradle.properties、镜像层和依赖工具生成的文件，禁止在里面留存凭据。

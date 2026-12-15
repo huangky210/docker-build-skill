@@ -1,3 +1,4 @@
+import { secretRun } from './inputs.mjs';
 import { templates } from './templates.mjs';
 // 从计划生成 Dockerfile 与 .dockerignore。
 // 只在「用户没有 Dockerfile」或「明确要求重新生成」时使用。
@@ -156,7 +157,7 @@ function systemSteps(plan, family, extras = []) {
   return [uninstallableNote(plan, family), systemInstall(plan, family, extras)].filter(Boolean);
 }
 
-function nodeDockerfile(plan, lockfiles, family, lines) {
+function nodeDockerfile(plan, lockfiles, family, lines, installRun) {
   const v = (key) => plan.value(key);
   const install = v('installCommand');
   const compile = v('buildCommand');
@@ -185,7 +186,7 @@ function nodeDockerfile(plan, lockfiles, family, lines) {
       if (lockfiles.includes(name)) lines.push(`COPY ${name} ./`);
     }
   }
-  if (install) lines.push(run(install));
+  if (install) lines.push(installRun(install));
   lines.push('RUN mkdir -p /app/node_modules', '', base, 'WORKDIR /app', ...toolchain);
   // workspace 的本地链接、Yarn PnP 及 postinstall 生成物不能只复制 node_modules。
   lines.push(whole ? 'COPY --from=deps /app/ ./' : 'COPY --from=deps /app/node_modules ./node_modules');
@@ -199,20 +200,20 @@ function nodeDockerfile(plan, lockfiles, family, lines) {
   lines.push('ENV NODE_ENV=production', `ENV PORT=${v('port')}`, `EXPOSE ${v('port')}`, jsonCmd(start));
 }
 
-function pythonDockerfile(plan, family, lines) {
+function pythonDockerfile(plan, family, lines, installRun) {
   const v = (key) => plan.value(key);
   const install = v('installCommand');
   lines.push(`FROM ${v('baseImage')}`, 'WORKDIR /app', 'ENV PYTHONUNBUFFERED=1', ...systemSteps(plan, family));
   // 单一 requirements.txt 且未引用本地依赖时，才可复用依赖层。
   const cacheable = !plan.pythonEdited && !plan.pythonNeedsSource &&
     install === 'pip install --no-cache-dir -r requirements.txt' && !plan.edited?.includes('installCommand');
-  if (cacheable) lines.push('COPY requirements.txt ./', run(install));
+  if (cacheable) lines.push('COPY requirements.txt ./', installRun(install));
   lines.push('COPY . .');
   if (plan.pythonEdited) {
     const override = pythonOverrides(v('pythonPackages') || []);
     if (override) lines.push(override);
   } else {
-    if (install && !cacheable) lines.push(run(install));
+    if (install && !cacheable) lines.push(installRun(install));
     // 纯版本清单之外还可能有独立工具。主清单已有相对引用时不能跨目录重复安装。
     if (!install || cacheable) auxiliaryPython(plan, lines);
   }
@@ -221,7 +222,8 @@ function pythonDockerfile(plan, family, lines) {
 }
 
 /** 根据已确认的计划渲染镜像，保留原始清单和用户覆盖。 */
-export function renderDockerfile(plan, { lockfiles = [] } = {}) {
+export function renderDockerfile(plan, { lockfiles = [], secretIds = [] } = {}) {
+  const installRun = (command) => secretRun(run(command), secretIds);
   const v = (key) => plan.value(key);
   const base = v('baseImage');
   const port = v('port');
@@ -230,11 +232,11 @@ export function renderDockerfile(plan, { lockfiles = [] } = {}) {
   const lines = ['# 由 docker-build 自动生成', `# 类型：${label}；如需完全自控，请在源码里放一个 Dockerfile 并重新扫描。`];
 
   if (templates[plan.stack]) {
-    templates[plan.stack].render({ plan, meta: plan.templateMeta, lines, run, jsonCmd, systemSteps, family });
+    templates[plan.stack].render({ plan, meta: plan.templateMeta, lines, run, buildRun: installRun, jsonCmd, systemSteps, family });
   } else if (plan.stack === 'node') {
-    nodeDockerfile(plan, lockfiles, family, lines);
+    nodeDockerfile(plan, lockfiles, family, lines, installRun);
   } else if (plan.stack === 'python') {
-    pythonDockerfile(plan, family, lines);
+    pythonDockerfile(plan, family, lines, installRun);
   } else if (plan.stack === 'go') {
     // build 是测试容器的显式目标，保留 Go、源码、模块和测试数据。
     const manager = plan.systemByManager || {};
@@ -342,20 +344,26 @@ async function missingCopyNotes(context, text) {
 }
 
 /** 只读复制源码。未提供生成文本时沿用源码的 Dockerfile。 */
-export async function stageContext({ sourceDir, dockerfileText, envFile = null, excludeDirs = [] }) {
+export async function stageContext({ sourceDir, dockerfileText, envFile = null, secretFiles = [], excludeDirs = [] }) {
   const own = dockerfileText == null;
   const excluded = new Set(excludeDirs);
   const env = envFile ? await fileInfo(envFile) : null;
   if (envFile && !env?.isFile()) throw new Error(`env 文件不存在或不是文件：${envFile}`);
   if (env?.ino === 0n) throw new Error('无法确认运行时 env 文件身份，已停止构建');
-  const isEnv = async (file) => {
+  const protectedFiles = env ? [env] : [];
+  for (const file of secretFiles) {
     const info = await fileInfo(file);
-    return info?.dev === env.dev && info.ino === env.ino;
+    if (!info?.isFile() || !info.ino) throw new Error('无法核对构建凭据文件，已停止构建');
+    protectedFiles.push(info);
+  }
+  const isProtected = async (file) => {
+    const info = await fileInfo(file);
+    return info && protectedFiles.some((p) => info.dev === p.dev && info.ino === p.ino);
   };
   const original = path.join(sourceDir, 'Dockerfile');
   const ignore = path.join(sourceDir, '.dockerignore');
-  if (env && (await isEnv(original) || await isEnv(ignore) || (own && await isEnv(original + '.dockerignore')))) {
-    throw new Error('运行时 env 文件与 Dockerfile 或 .dockerignore 冲突，请分开存放');
+  if (protectedFiles.length && (await isProtected(original) || await isProtected(ignore) || (own && await isProtected(original + '.dockerignore')))) {
+    throw new Error('运行时 env 文件或构建凭据与 Dockerfile 或 .dockerignore 冲突，请分开存放');
   }
   const text = dockerfileText ?? await readFile(original, 'utf8');
   // 使用项目原生 Dockerfile 名称，让 Docker 自动遵循 Dockerfile.dockerignore 优先级。
@@ -383,7 +391,9 @@ export async function stageContext({ sourceDir, dockerfileText, envFile = null, 
         const name = path.basename(src);
         // 首次构建可能尚未指定 env。复制前排除，避免被 .dockerignore 的反向规则重新纳入。
         if (name === '.git' || (!own && SKIP.has(name)) || /\.env$|^\.env\./i.test(name)) return false;
-        return !env || !(await isEnv(src));
+        if (!own && /^(?:\.m2|\.gradle)$/i.test(name)) return false;
+        if (!own && /^(?:\.npmrc|\.pypirc|pip\.conf|pip\.ini|\.netrc|_netrc)$/i.test(name)) return false;
+        return !protectedFiles.length || !(await isProtected(src));
       },
     });
     if (merged !== null) await writeFile(ignorePath, merged, { flag: 'wx' });
