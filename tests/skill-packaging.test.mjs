@@ -1,0 +1,138 @@
+// docker-build 技能打包：SKILL 结构/协议关键词、审计全绿、CLI 帮助与退出码、README/包元数据。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, readFile, writeFile, cp, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const SKILL_DIR = path.join(ROOT, 'skills', 'docker-build');
+const INSTALLER = path.join(ROOT, 'bin', 'install-skill.mjs');
+const AUDIT = path.join(ROOT, 'scripts', 'audit-skill.mjs');
+const CLI = path.join(ROOT, 'bin', 'toolchain.mjs');
+
+function run(args, { env = {}, cwd = ROOT } = {}) {
+  return new Promise((resolve) => execFile(process.execPath, args, { cwd, env: { ...process.env, ...env }, timeout: 120000, maxBuffer: 8 * 1024 * 1024 },
+    (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr, out: `${stdout}${stderr}` })));
+}
+async function makeHome() {
+  const home = await mkdtemp(path.join(tmpdir(), 'db-skill-pack-'));
+  for (const dir of ['.agents', '.claude', '.codex', '.gemini']) await mkdir(path.join(home, dir), { recursive: true });
+  return home;
+}
+
+test('SKILL.md：frontmatter 完整、references 链接有效、协议关键词齐全、保持精简', async () => {
+  const text = await readFile(path.join(SKILL_DIR, 'SKILL.md'), 'utf8');
+  const front = /^---\n([\s\S]*?)\n---\n/.exec(text)?.[1] || '';
+  assert.match(front, /^name: docker-build$/m);
+  const desc = /^description: (.+)$/m.exec(front)?.[1] || '';
+  for (const word of ['镜像', '构建', '确认', '中断']) assert.ok(desc.includes(word), `description 缺触发词：${word}`);
+  assert.match(front, /^when_to_use: /m);
+  assert.match(front, /^allowed-tools: Read Bash Glob Grep Write Edit$/m);
+  assert.ok(text.split('\n').length <= 250, 'SKILL.md 应保持精简（≤250 行）');
+
+  const links = [...text.matchAll(/\]\(([^)]+\.md)\)/g)].map((m) => m[1]);
+  assert.ok(links.length >= 2, 'SKILL 应链接 references');
+  for (const link of links) assert.ok(existsSync(path.join(SKILL_DIR, link)), `SKILL 链接失效：${link}`);
+
+  // 协议与最近能力关键词
+  for (const word of ['--dry-run', '--json', '--yes', 'confirm', 'missing', 'healthCandidates', 'overridable', '退出码', '130', '中断', '清理',
+    '--skip-smoke', '--no-cache', '--runtime-env-file', '--set', '--rm', '--save', '所有字段', '多语言', '前端依赖', '后端依赖', '折叠',
+    '上传', '候选', 'NEED_INPUT', 'DOCKER_BUILD_TOOLCHAIN_HOME']) {
+    assert.ok(text.includes(word), `SKILL 缺关键词：${word}`);
+  }
+  // 反向路由
+  assert.match(text, /什么时候不要用这个技能/);
+});
+
+test('审计：装到四宿主后 41/41 全绿；改坏一份已装内容会被发现；--json 可解析', async () => {
+  const home = await makeHome();
+  try {
+    const install = await run([INSTALLER, '--skill', 'docker-build'], { env: { HOME: home } });
+    assert.equal(install.code, 0, install.out);
+    for (const host of ['.agents', '.claude', '.codex', '.gemini']) {
+      assert.ok(existsSync(path.join(home, host, 'skills', 'docker-build', 'SKILL.md')), `缺宿主安装：${host}`);
+    }
+    const audit = await run([AUDIT], { env: { HOME: home } });
+    assert.equal(audit.code, 0, audit.out);
+    assert.match(audit.out, /通过 41\/41，缺口 0 项/);
+
+    const json = JSON.parse((await run([AUDIT, '--json'], { env: { HOME: home } })).stdout);
+    assert.equal(json.gaps.length, 0);
+    assert.equal(json.passed, 41);
+
+    // 审计有牙齿：某宿主装的内容被改 → I1 失败并退出 1
+    const target = path.join(home, '.claude', 'skills', 'docker-build', 'SKILL.md');
+    const original = await readFile(target, 'utf8');
+    await writeFile(target, `${original}\n<!-- tampered -->\n`);
+    const bad = await run([AUDIT], { env: { HOME: home } });
+    assert.equal(bad.code, 1, '内容不一致时审计应失败');
+    assert.match(bad.out, /I1/);
+    await writeFile(target, original);
+    assert.equal((await run([AUDIT], { env: { HOME: home } })).code, 0);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('CLI 帮助与退出码：--help 退出 0、无命令/未知命令退出 2', async () => {
+  const help = await run([CLI, '--help']);
+  assert.equal(help.code, 0, help.out);
+  for (const word of ['自动打镜像（docker-build）', 'build <目录|压缩包>', 'build-serve', '--set', '--rm', '--runtime-env-file', '--languages']) {
+    assert.ok(help.out.includes(word), `帮助缺：${word}`);
+  }
+  assert.equal((await run([CLI])).code, 2, '无命令应退出 2');
+  const unknown = await run([CLI, 'deploy']);
+  assert.equal(unknown.code, 2, '未知命令应退出 2');
+  assert.match(unknown.out, /未知命令/);
+  assert.equal((await run([CLI, 'build', '--dry-run', '--json'])).code, 1, '缺源码路径应退出 1');
+});
+
+test('README / package / 文档：GitHub 安装入口、必需说明、本地链接有效', async () => {
+  const readme = await readFile(path.join(ROOT, 'README.md'), 'utf8');
+  assert.match(readme, /github\.com\/huangky210\/docker-build-skill/);
+  assert.match(readme, /install-skill\.mjs --skill docker-build/);
+  assert.match(readme, /git clone https:\/\/github\.com\/huangky210\/docker-build-skill\.git/);
+  for (const word of ['--set', '多语言', '候选', '前端依赖', '后端依赖', '折叠', 'build-serve', 'DOCKER_BUILD_TOOLCHAIN_HOME']) {
+    assert.ok(readme.includes(word), `README 缺：${word}`);
+  }
+  const pkg = JSON.parse(await readFile(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.equal(pkg.name, 'docker-build-skill');
+  assert.equal(pkg.type, 'module');
+  assert.ok(!pkg.dependencies || Object.keys(pkg.dependencies).length === 0, '仓库应零外部依赖（无需 npm install）');
+  assert.match(pkg.scripts.audit, /audit-skill/);
+
+  // README 本地链接都指向真实文件
+  for (const match of readme.matchAll(/\]\(([^)\s]+)\)/g)) {
+    const target = match[1].split('#')[0];
+    if (!target || /^(https?:|mailto:|#)/.test(target)) continue;
+    assert.ok(existsSync(path.resolve(ROOT, target)), `README 链接失效：${match[1]}`);
+  }
+
+  // 文档覆盖三平台 + 交付说明齐全 + 不再引用已移除的 algorithm-delivery/旧目录
+  const hosts = await readFile(path.join(ROOT, 'docs', 'HOSTS.md'), 'utf8');
+  const delivery = await readFile(path.join(ROOT, 'docs', 'DOCKER-BUILD-SKILL.md'), 'utf8');
+  for (const word of ['gemini', 'codex', 'claude code', '.gemini/skills', '.codex/skills', '.claude/skills']) {
+    assert.ok(hosts.toLowerCase().includes(word) || readme.toLowerCase().includes(word), `缺平台说明：${word}`);
+  }
+  for (const word of ['安装', '交互', '故障', '移植', 'gemini', 'codex', 'claude code', '已知边界']) {
+    assert.ok(delivery.toLowerCase().includes(word), `交付说明缺：${word}`);
+  }
+  assert.ok(!/algorithm-delivery/.test(hosts + delivery + readme), '仓库文档不应再引用已移除的 algorithm-delivery');
+  assert.ok(!existsSync(path.join(ROOT, 'skill')), '不应包含 algorithm-delivery 源目录');
+});
+
+test('示例项目可被扫描（hello-api 契约）', async () => {
+  const { scanSource } = await import('../src/imagebuild/scan.mjs');
+  const scan = await scanSource(path.join(ROOT, 'examples', 'hello-api'));
+  assert.equal(scan.stack, 'node');
+  assert.equal(scan.stackLabel, 'Node.js');
+  const result = await run([CLI, 'build', path.join(ROOT, 'examples', 'hello-api'), '--dry-run', '--json']);
+  assert.equal(result.code, 0, result.out);
+  const plan = JSON.parse(result.stdout);
+  assert.equal(plan.ok, true);
+  assert.ok(plan.items.every((item) => item.overridable === true));
+});

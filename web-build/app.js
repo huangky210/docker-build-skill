@@ -1,0 +1,390 @@
+// docker-build 的 Web 前端：与 CLI 同一套语义。
+// 状态机：scan → confirm → build → (failed? decide) → done/cancelled
+const $ = (selector) => document.querySelector(selector);
+
+const STATUS_TEXT = { ok: '已确定', confirm: '需确认', missing: '必填未填', skip: '可跳过' };
+const FIELD_HINT = {
+  tag: '镜像名，如 svc:1.0', platform: '部署机架构', port: '容器内监听端口',
+  baseImage: 'FROM 哪个镜像', startCommand: '容器启动命令', healthPath: '留空＝TCP 探活',
+  testCommand: '构建后跑的测试', installCommand: '装依赖命令', buildCommand: '编译命令',
+  envNames: '只记名字，不要填值',
+};
+
+let plan = null;       // 最近一次扫描结果
+let planInitial = null; // 用于「还原扫描值」
+let jobId = null;
+let source = null;
+let uploaded = null;   // 浏览器上传的压缩包：{ path, name, size }
+let eventSource = null;
+
+function toast(text, kind = '') {
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.textContent = text;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 3200);
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    headers: { 'content-type': 'application/json' },
+    ...options,
+    body: options.body ? JSON.stringify(options.body) : undefined,
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || `请求失败（${response.status}）`);
+  return data;
+}
+
+// ---------------------------------------------------------------- 扫描
+async function scan() {
+  const typed = $('#source').value.trim();
+  // 手工输入路径优先；没输入时用刚上传的压缩包路径
+  if (typed) uploaded = null;
+  const value = typed || (uploaded ? uploaded.path : '');
+  if (!value) return toast('先填代码目录或压缩包路径，或上传一个压缩包', 'bad');
+  source = value;
+  $('#scan').disabled = true;
+  $('#scan-hint').textContent = '扫描中…';
+  try {
+    const result = await api('/api/plan', { method: 'POST', body: { path: value } });
+    plan = result.plan;
+    planInitial = JSON.parse(JSON.stringify(result.plan));
+    renderPlan(result.plan, result.blockers);
+    const cov = plan.coverage;
+    const covText = cov ? ` · 扫描 ${cov.scannedFiles} 个文件${cov.unparsed?.length ? ` · ${cov.unparsed.length} 项未解析` : ''}` : '';
+    const uploadText = uploaded ? `（来自上传：${uploaded.name}）` : '';
+    $('#scan-hint').textContent = `扫描完成：${plan.stackLabel}${plan.hasDockerfile ? '（有 Dockerfile，直接用它）' : ''}${uploadText}${covText}`;
+    $('#step-confirm').classList.remove('hidden');
+    $('#step-run').classList.add('hidden');
+  } catch (error) {
+    $('#scan-hint').textContent = '';
+    toast(error.message, 'bad');
+  } finally {
+    $('#scan').disabled = false;
+  }
+}
+
+// ---------------------------------------------------------------- 上传压缩包
+async function uploadArchive(file) {
+  if (!file) return;
+  const hint = $('#upload-hint');
+  hint.textContent = `上传中：${file.name}（${(file.size / 1024 / 1024).toFixed(1)} MB）…`;
+  const form = new FormData();
+  form.append('file', file, file.name);
+  try {
+    const response = await fetch('/api/upload', { method: 'POST', body: form });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `上传失败（${response.status}）`);
+    uploaded = { path: data.path, name: data.name, size: data.size };
+    $('#source').value = '';
+    hint.textContent = `已上传：${data.name}（${(data.size / 1024 / 1024).toFixed(1)} MB），正在扫描…`;
+    await scan();
+  } catch (error) {
+    hint.textContent = '';
+    toast(error.message, 'bad');
+  } finally {
+    $('#upload').value = '';
+  }
+}
+
+const PLATFORMS = ['linux/amd64', 'linux/arm64'];
+const LANGUAGE_OPTIONS = ['Node.js', 'Python', 'Go', '静态站点', 'Java', 'Ruby', 'PHP', 'Rust', '.NET'];
+const LIST_KEYS = ['envNames', 'frontendDeps', 'backendPackages', 'pythonPackages', 'systemPackages'];
+// 依赖环境分组在页面上拆成「前端依赖 / 后端依赖」两块可折叠面板
+const DEPS_PANELS = {
+  frontend: { title: '前端依赖', keys: ['frontendDeps'] },
+  backend: { title: '后端依赖', keys: ['backendPackages', 'pythonPackages', 'systemPackages', 'backendDeps'] },
+};
+const DEPS_PANEL_KEYS = new Set([...DEPS_PANELS.frontend.keys, ...DEPS_PANELS.backend.keys]);
+let editBase = null; // 渲染时的基准计划（用于判断哪些字段被人工改过）
+
+function valueToString(item) {
+  if (Array.isArray(item.value)) return item.value.join(', ');
+  return item.value === null || item.value === undefined ? '' : String(item.value);
+}
+
+function normalizeForCompare(key, value) {
+  const text = String(value ?? '');
+  if (LIST_KEYS.includes(key)) return text.split(/[,，\s]+/).map((item) => item.trim()).filter(Boolean).join(',');
+  if (key === 'stackLabel') return text.split(/[,，+、]+/).map((item) => item.trim()).filter(Boolean).join(' + ');
+  return text.trim();
+}
+
+/** 渲染计划：按模块分组；所有字段都可人工修改；依赖拆成前端/后端折叠面板。 */
+function renderPlan(data, blockers) {
+  const list = $('#plan-list');
+  editBase = JSON.parse(JSON.stringify(data));
+  const editable = data.items.filter((item) => item.status === 'confirm' || item.status === 'missing');
+  $('#plan-count').textContent = editable.length ? `${editable.length} 项待确认 · 全部字段可修改` : '全部字段可修改';
+  $('#plan-summary').textContent = data.items
+    .filter((item) => item.status === 'ok')
+    .map((item) => `${item.label}＝${format(item)}`)
+    .join(' · ');
+
+  // 按 groups 顺序分组；没有 groups 时退化为单组（向后兼容旧 payload）
+  const groups = data.groups?.length ? data.groups : [{ id: 'all', label: '全部字段', desc: '', items: data.items.map((item) => item.key) }];
+  const byKey = new Map(data.items.map((item) => [item.key, item]));
+  const candidates = data.healthCandidates || [];
+  list.innerHTML = groups.map((group) => renderGroup(group, byKey, candidates)).join('')
+    + (candidates.length ? `<datalist id="health-candidates">${candidates.map((candidate) => `<option value="${escapeAttr(candidate.path)}">${escapeHtml(candidate.file || '')}</option>`).join('')}</datalist>` : '')
+    + `<datalist id="language-options">${LANGUAGE_OPTIONS.map((lang) => `<option value="${escapeAttr(lang)}"></option>`).join('')}</datalist>`;
+
+  // 健康路径候选快捷按钮：点一下填进输入框
+  list.querySelectorAll('[data-hp]').forEach((button) => {
+    button.onclick = () => {
+      const input = list.querySelector('input[data-key="healthPath"]');
+      if (!input) return;
+      input.value = button.dataset.hp;
+      input.focus();
+    };
+  });
+  // 语言多选 chips：点击切换该语言是否包含在「语言 / 运行时」里
+  list.querySelectorAll('[data-lang]').forEach((button) => {
+    button.onclick = () => {
+      const input = list.querySelector('input[data-key="stackLabel"]');
+      if (!input) return;
+      const langs = input.value.split(/[,，+、]+/).map((item) => item.trim()).filter(Boolean);
+      const lang = button.dataset.lang;
+      const at = langs.indexOf(lang);
+      if (at >= 0) langs.splice(at, 1); else langs.push(lang);
+      input.value = langs.join(' + ');
+      list.querySelectorAll('[data-lang]').forEach((chip) => {
+        chip.classList.toggle('active', langs.includes(chip.dataset.lang));
+      });
+    };
+  });
+
+  $('#build').disabled = blockers.length > 0;
+  $('#blockers').textContent = blockers.length ? `还缺：${blockers.join('；')}` : '';
+  if (data.notes?.length) $('#blockers').textContent += (blockers.length ? '  ' : '') + data.notes.join('；');
+}
+
+function renderGroup(group, byKey, candidates) {
+  const heading = `<h3 class="plan-group-title">${escapeHtml(group.label)}${group.desc ? `<span class="muted"> · ${escapeHtml(group.desc)}</span>` : ''}</h3>`;
+  if (group.id !== 'deps') {
+    const rows = (group.items || []).map((key) => byKey.get(key)).filter(Boolean).map((item) => planRow(item, candidates)).join('');
+    return `<section class="plan-group" data-group="${escapeAttr(group.id)}">${heading}${rows}</section>`;
+  }
+  // 依赖环境：装依赖 / 环境变量是普通行；依赖清单分前端、后端两块折叠面板
+  const rows = (group.items || []).map((key) => byKey.get(key)).filter(Boolean);
+  const before = rows.filter((item) => !DEPS_PANEL_KEYS.has(item.key) && item.key !== 'envNames');
+  const after = rows.filter((item) => item.key === 'envNames');
+  const panel = (id, countText, items) => {
+    const cfg = DEPS_PANELS[id];
+    const body = items.map((item) => planRow(item, candidates)).join('');
+    return `<details class="dep-panel" data-panel="${id}"><summary><span class="dep-title">${cfg.title}</span><span class="dep-count">${countText}</span><span class="dep-hint">点击展开查看 / 修改 / 确认全部</span></summary><div class="dep-body">${body}</div></details>`;
+  };
+  const frontendItems = DEPS_PANELS.frontend.keys.map((key) => byKey.get(key)).filter(Boolean);
+  const backendItems = DEPS_PANELS.backend.keys.map((key) => byKey.get(key)).filter(Boolean);
+  const count = (key) => (byKey.get(key)?.value || []).length;
+  return `<section class="plan-group" data-group="deps">${heading}
+    ${before.map((item) => planRow(item, candidates)).join('')}
+    ${panel('frontend', `${count('frontendDeps')} 个`, frontendItems)}
+    ${panel('backend', `包 ${count('backendPackages')} 个 · Python ${count('pythonPackages')} 个 · 系统包 ${count('systemPackages')} 个`, backendItems)}
+    ${after.map((item) => planRow(item, candidates)).join('')}
+  </section>`;
+}
+
+function planRow(item, candidates = []) {
+  const value = valueToString(item);
+  const editable = item.overridable !== false; // 所有字段默认都可人工修改
+  let input;
+  if (item.key === 'healthPath') {
+    input = `<input data-key="healthPath" list="health-candidates" value="${escapeAttr(value)}" placeholder="留空＝TCP 探活" />`;
+  } else if (item.key === 'platform') {
+    const options = [...new Set([...PLATFORMS, value].filter(Boolean))];
+    input = `<select data-key="platform">${options.map((platform) => `<option value="${escapeAttr(platform)}"${platform === value ? ' selected' : ''}>${escapeHtml(platform)}</option>`).join('')}</select>`;
+  } else if (item.key === 'stackLabel') {
+    input = `<input data-key="stackLabel" list="language-options" value="${escapeAttr(value)}" placeholder="可多种语言，如 Node.js + Python" />`;
+  } else if (LIST_KEYS.includes(item.key)) {
+    input = `<input data-key="${item.key}" value="${escapeAttr(value)}" placeholder="逗号分隔，可增删；留空表示清空" />`;
+  } else {
+    input = `<input data-key="${item.key}" value="${escapeAttr(value)}" />`;
+  }
+  const healthCandidates = item.key === 'healthPath' && candidates.length
+    ? `<div class="cand-line">候选：${candidates.map((candidate) => `<button type="button" class="cand" data-hp="${escapeAttr(candidate.path)}" title="${escapeAttr(candidate.file || '')}">${escapeHtml(candidate.path)}</button>`).join('')}<button type="button" class="cand" data-hp="" title="不用健康路径，用 TCP 探活">TCP 探活</button></div>`
+    : '';
+  const currentLangs = item.key === 'stackLabel' ? value.split(/[,，+、]+/).map((x) => x.trim()).filter(Boolean) : [];
+  const languageChips = item.key === 'stackLabel'
+    ? `<div class="cand-line">常用语言：${LANGUAGE_OPTIONS.map((lang) => `<button type="button" class="cand${currentLangs.includes(lang) ? ' active' : ''}" data-lang="${escapeAttr(lang)}">${escapeHtml(lang)}</button>`).join('')}</div>`
+    : '';
+  const sourceLine = `<span class="muted">← ${escapeHtml(item.source || '')}${item.desc ? ` · ${escapeHtml(item.desc)}` : ''}</span>`;
+  return `<div class="plan-row ${item.status}" data-row="${item.key}" data-group="${escapeAttr(item.group || '')}">
+    <div class="plan-label">${escapeHtml(item.label)}${item.required ? '<span class="req">必填</span>' : ''}${item.overridable !== false ? '<span class="ovr">可改</span>' : ''}</div>
+    <div class="plan-value">${editable ? input : `<code>${escapeHtml(value)}</code>`}${healthCandidates}${languageChips}</div>
+    <div class="plan-status"><span class="chip ${item.status}">${STATUS_TEXT[item.status] || item.status}</span></div>
+    <div class="plan-source">${sourceLine}</div>
+  </div>`;
+}
+
+function format(item) {
+  if (LIST_KEYS.includes(item.key)) {
+    const list = item.value || [];
+    return list.length ? (list.length <= 6 ? list.join(', ') : `${list.slice(0, 6).join(', ')} …共 ${list.length} 个`) : '';
+  }
+  return item.value === null || item.value === undefined ? '' : String(item.value);
+}
+const escapeHtml = (text) => String(text).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+const escapeAttr = escapeHtml;
+
+/** 收集被人工改过的字段（只提交与扫描结果不同的值，避免把未改的推断值当成人工覆盖）。 */
+function collectOverrides() {
+  const overrides = {};
+  for (const input of document.querySelectorAll('#plan-list [data-key]')) {
+    const key = input.dataset.key;
+    const raw = input.value;
+    const baseItem = editBase?.items?.find((item) => item.key === key);
+    const baseValue = baseItem ? (Array.isArray(baseItem.value) ? baseItem.value.join(',') : (baseItem.value ?? '')) : '';
+    if (normalizeForCompare(key, raw) === normalizeForCompare(key, baseValue)) continue;
+    overrides[key] = String(raw);
+  }
+  return overrides;
+}
+
+// ---------------------------------------------------------------- 构建
+async function build() {
+  if (!source) return toast('先扫描源码', 'bad');
+  $('#step-run').classList.remove('hidden');
+  $('#decide').classList.add('hidden');
+  $('#steps').innerHTML = '';
+  $('#log').textContent = '';
+  try {
+    const overrides = collectOverrides();
+    const buildPath = (typeof overrides.source === 'string' && overrides.source.trim()) || source;
+    const result = await api('/api/build', { method: 'POST', body: { path: buildPath, overrides } });
+    jobId = result.jobId;
+    $('#job-id').textContent = jobId;
+    $('#cancel').classList.remove('hidden');
+    follow(jobId);
+  } catch (error) {
+    toast(error.message, 'bad');
+  }
+}
+
+/** 订阅 SSE：日志实时进 log 区，结束时渲染步骤与失败决策。 */
+function follow(id) {
+  if (eventSource) eventSource.close();
+  eventSource = new EventSource(`/api/jobs/${id}/events`);
+  eventSource.onmessage = (event) => {
+    const payload = JSON.parse(event.data);
+    if (payload.line !== undefined) {
+      const log = $('#log');
+      log.textContent += `${payload.line}\n`;
+      log.scrollTop = log.scrollHeight;
+      $('#steps').innerHTML = extractSteps(log.textContent);
+      return;
+    }
+    if (payload.done) {
+      eventSource.close();
+      eventSource = null;
+      $('#cancel').classList.add('hidden');
+      renderReport(payload.report, payload.status);
+    }
+  };
+  eventSource.onerror = () => { eventSource?.close(); eventSource = null; };
+}
+
+/** 从日志文本里实时抽取步骤状态（构建/冒烟/测试）。 */
+function extractSteps(text) {
+  const steps = [
+    { name: '构建镜像', match: /docker build|构建完成/ },
+    { name: '冒烟检查', match: /冒烟通过|冒烟失败/ },
+    { name: '运行测试', match: /测试通过|测试失败/ },
+  ];
+  return steps.map((step) => {
+    const line = text.split('\n').reverse().find((item) => step.match.test(item)) || '';
+    const failed = /失败/.test(line);
+    const done = Boolean(line);
+    return `<div class="step ${done ? (failed ? 'failed' : 'ok') : 'pending'}">${done ? (failed ? '✗' : '✓') : '·'} ${step.name}</div>`;
+  }).join('');
+}
+
+async function renderReport(report, status) {
+  if (!report) return;
+  $('#steps').innerHTML = (report.steps || []).map((step) => {
+    const icon = step.status === 'ok' ? '✓' : step.status === 'failed' ? '✗' : '·';
+    return `<div class="step ${step.status}">${icon} ${escapeHtml(step.name)} <span class="muted">${escapeHtml(step.detail || '')}</span></div>`;
+  }).join('');
+
+  if (status === 'cancelled') {
+    showDecide('已中断', ['重新扫描后可以再来一次'], [], 'ok');
+    return;
+  }
+  if (report.ok) {
+    toast(report.smokeSkipped ? '构建完成（冒烟被跳过，不代表服务可访问）' : '构建完成，冒烟通过', 'ok');
+    $('#subtitle').textContent = `镜像 ${report.image} · ${(report.sizeBytes / 1024 ** 2).toFixed(0)} MB · ${report.platform}`;
+    return;
+  }
+  // 失败：停下问用户下一步
+  const options = [];
+  if (report.failedAt === 'smoke' && report.missingEnv?.length) {
+    options.push({ action: 'retry-env', label: '注入环境变量文件后重试', prompt: 'env 文件路径（KEY=VALUE 每行一个，值不会写进镜像）' });
+    const candidates = (plan?.healthCandidates || []).map((candidate) => candidate.path);
+    options.push({ action: 'retry-health', label: '改健康路径重试', prompt: `健康路径（候选：${candidates.join('、') || '无'}；留空＝TCP 探活）` });
+    options.push({ action: 'skip-smoke', label: '跳过探活继续' });
+  } else if (report.failedAt === 'smoke') {
+    const candidates = (plan?.healthCandidates || []).map((candidate) => candidate.path);
+    options.push({ action: 'retry-health', label: '改健康路径重试', prompt: `健康路径（候选：${candidates.join('、') || '无'}；留空＝TCP 探活）` });
+    options.push({ action: 'skip-smoke', label: '跳过探活继续' });
+  } else if (report.failedAt === 'build') {
+    options.push({ action: 'retry-health', label: '重试（保持参数）' });
+  }
+  options.push({ action: 'abort', label: '结束' });
+  const tail = report.buildLogTail || report.containerLogTail || '';
+  showDecide(`构建没通过：卡在「${report.failedAt}」`, report.nextSteps || [], options, 'bad', tail);
+}
+
+function showDecide(title, nextSteps, options, kind, tail = '') {
+  $('#decide').classList.remove('hidden');
+  $('#decide-title').textContent = title;
+  const actions = $('#decide-actions');
+  actions.innerHTML = nextSteps.map((step) => `<div class="next">→ ${escapeHtml(step)}</div>`).join('') + options.map((option) => `<button data-action="${option.action}" data-prompt="${escapeAttr(option.prompt || '')}" class="${option.action === 'abort' ? 'ghost' : 'primary'}">${escapeHtml(option.label)}</button>`).join('');
+  $('#decide-tail').textContent = tail;
+  actions.querySelectorAll('button').forEach((button) => {
+    button.onclick = async () => {
+      const action = button.dataset.action;
+      if (action === 'abort') { $('#decide').classList.add('hidden'); return; }
+      let answer = '';
+      if (button.dataset.prompt) {
+        const raw = window.prompt(button.dataset.prompt, '');
+        if (raw === null) return; // 取消弹窗：什么都不做，不能当成「清空」
+        answer = raw;
+      }
+      if (action === 'retry-env' && !answer.trim()) { toast('需要填 env 文件路径', 'bad'); return; }
+      const body = { action };
+      if (action === 'retry-health') body.healthPath = answer;
+      if (action === 'retry-env') body.envFile = answer;
+      try {
+        const result = await api(`/api/jobs/${jobId}/decide`, { method: 'POST', body });
+        jobId = result.jobId || jobId;
+        $('#job-id').textContent = jobId;
+        $('#decide').classList.add('hidden');
+        $('#log').textContent = '';
+        $('#cancel').classList.remove('hidden');
+        follow(jobId);
+      } catch (error) {
+        toast(error.message, 'bad');
+      }
+    };
+  });
+}
+
+// ---------------------------------------------------------------- 中断
+async function cancel() {
+  if (!jobId) return;
+  try {
+    await api(`/api/jobs/${jobId}/cancel`, { method: 'POST', body: {} });
+    toast('已中断并清理', 'ok');
+  } catch (error) {
+    toast(error.message, 'bad');
+  }
+}
+
+$('#scan').onclick = scan;
+$('#source').onkeydown = (event) => { if (event.key === 'Enter') scan(); };
+$('#source').oninput = () => { if ($('#source').value.trim()) uploaded = null; };
+$('#upload').onchange = () => uploadArchive($('#upload').files[0]);
+$('#build').onclick = build;
+$('#cancel').onclick = cancel;
+$('#revert').onclick = () => { if (planInitial) renderPlan(planInitial, []); };
