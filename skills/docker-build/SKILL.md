@@ -50,8 +50,8 @@ tc build ./repo --service services/api --dry-run --json
 
 - 平台支持 `linux/amd64`、`linux/arm64`。确认部署目标，本机验收说明实际测试架构。提交明确的版本标签，避免替换他人镜像。
 - `healthCandidates` 列出候选路径。终端可输入编号。优先使用真实 HTTP 健康接口，`--health none` 使用 TCP。HTTP 和 TCP 都不能替代业务返回值校验。
-- 自动生成模板覆盖 Node.js、Python、Go、静态站点。Java、Ruby、PHP、Rust、.NET 可识别，优先使用项目自带的 Dockerfile。相关限制见[各栈构建规则](references/stacks.md)。
-- 自带 Dockerfile 时，保留其构建步骤和项目忽略规则。生成模板时合并默认规则与项目 `.dockerignore`，支持的系统包按基础镜像的包管理器安装。计划与实际命令不符时停止并核对。
+- 优先采用选中服务自带的 Dockerfile，保留其构建步骤和项目忽略规则。没有 Dockerfile 时，自动模板覆盖 Node.js、Python、Go、静态站点、Java、Ruby、PHP、Rust 和 .NET。生成模板会合并默认规则与项目 `.dockerignore`，按基础镜像的包管理器安装支持的系统包。
+- 核对 Java 主类和构建工具、Cargo 二进制入口、.NET 目标框架与程序集，以及 Ruby、PHP 的包管理器和服务入口。入口不唯一或产物位置不确定时，按[各栈构建规则](references/stacks.md)补齐 `--compile` 和 `--start`，再检查计划。PHP 内置服务器仅用于开发验证。
 
 ### 3. 构建、冒烟和测试
 
@@ -77,7 +77,7 @@ tc build ./repo --service services/api --yes --json \
 
 1. 记录 `image`、`imageId`、`platform`、`sizeBytes`、服务和端口。
 2. 列出 `smoke.target`、`smoke.detail`。`weak` 表示仅有有限的 TCP 证据。`smokeSkipped` 为真时明确写“未验证服务可访问”。
-3. 列出 `test.stage`、`command`、`code` 和必要的日志摘要。自动 Go 模板在 build 阶段跑测试，在运行镜像做冒烟。没有测试命令时写“未运行测试”。
+3. 列出 `test.stage`、`command`、`code` 和必要的日志摘要。自动 Go、Java、Rust、.NET 模板使用编译阶段镜像测试（`build`）。其余模板和项目自有 Dockerfile 在运行镜像测试（`runtime`）。冒烟始终使用最终镜像。没有测试命令时写“未运行测试”。
 4. `--save` 成功后提供 `export.path`、`sizeBytes` 和 `sha256`。只在明确要求清理时加 `--rm`。导出失败保留本地标签，清理失败单列。需要验证可迁移性时，在隔离环境 `docker load`，比对镜像 ID 与平台，再发业务请求。区分同机回载与目标机验收。
 
 ## 故障和中断

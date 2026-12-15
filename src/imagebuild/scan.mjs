@@ -1,3 +1,4 @@
+import { templates } from './templates.mjs';
 // 扫描源码，产出打镜像所需的全部事实。
 //
 // 本文件只做「把分析报告翻译成结论字段」，盘点与识别逻辑都在 analyze.mjs：
@@ -6,7 +7,7 @@
 //   - 端口、健康检查、环境变量、构建/启动命令
 //   - 覆盖报告（扫了多少、识别了什么、没解析什么、有哪些局限）
 import path from 'node:path';
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, stat, readdir } from 'node:fs/promises';
 import { exists, readJson } from '../lib/fs.mjs';
 import { analyzeProject, inventory } from './analyze.mjs';
 import { pythonInstallCommand } from './python.mjs';
@@ -57,13 +58,27 @@ async function serviceRoots(root) {
     if (!folders.has(dir)) folders.set(dir, new Set());
     folders.get(dir).add(path.basename(file));
   }
+  // public/ and bin/ are part of the application, not standalone services.
+  for (const [dir, names] of folders) {
+    const leaf = path.posix.basename(dir);
+    if ((leaf === 'public' && (names.has('index.php') || names.has('router.php'))) ||
+        (leaf === 'bin' && names.has('rails'))) {
+      if (names.has('Dockerfile') || dirsWithManifests.has(dir)) continue;
+      const parent = path.posix.dirname(dir);
+      if (!folders.has(parent)) folders.set(parent, new Set());
+      for (const file of names) folders.get(parent).add(leaf + '/' + file);
+    }
+  }
   const roots = [];
+  const nodeWorkspaces = new Set();
   const nestedUnder = (parents, dir) => parents.some((parent) => parent === '.' || dir.startsWith(parent + '/'));
   const candidates = [...folders.keys()].sort((a, b) => a === '.' ? -1 : b === '.' ? 1 : a.localeCompare(b));
   for (const dir of candidates) {
     const names = folders.get(dir);
-    const nested = nestedUnder(roots, dir);
-    const standalone = !nested && (dirsWithManifests.has(dir) || names.has('index.html') || PYTHON_ENTRIES.some((f) => names.has(f)));
+    const nested = nestedUnder(roots.filter((parent) => !nodeWorkspaces.has(parent)), dir);
+    const standalone = !nested && (dirsWithManifests.has(dir) || names.has('index.html') ||
+      [...PYTHON_ENTRIES, ...templates.ruby.markers, ...templates.php.markers].some((f) => names.has(f)) ||
+      [...names].some((name) => name.endsWith('.java')));
     let service = names.has('Dockerfile') || standalone;
     if (!service && names.has('package.json')) {
       const pkg = await readJson(path.join(root, dir, 'package.json')).catch(() => null);
@@ -75,12 +90,17 @@ async function serviceRoots(root) {
       const entry = await pythonEntry(path.join(root, dir));
       service = Boolean(entry.app);
     }
-    if (service) roots.push(dir);
+    if (service) {
+      roots.push(dir);
+      if (names.has('package.json') && !names.has('Dockerfile')) {
+        const pkg = await readJson(path.join(root, dir, 'package.json')).catch(() => null);
+        if (pkg?.workspaces && !pkg.scripts?.start && !pkg.scripts?.serve) nodeWorkspaces.add(dir);
+      }
+    }
   }
   // 无启动入口的 workspace 根清单通常只管理子包，避免把它当成可运行的服务。
-  if (roots.length > 1 && roots[0] === '.' && folders.get('.').has('package.json') && !folders.get('.').has('Dockerfile')) {
-    const pkg = await readJson(path.join(root, 'package.json')).catch(() => null);
-    if (pkg?.workspaces && !pkg.scripts?.start && !pkg.scripts?.serve) roots.shift();
+  for (const parent of nodeWorkspaces) {
+    if (roots.some((dir) => dir !== parent && nestedUnder([parent], dir))) roots.splice(roots.indexOf(parent), 1);
   }
   return { services: roots.length ? roots : ['.'], truncated };
 }
@@ -191,6 +211,7 @@ const STACKS = {
       };
     },
   },
+  ...templates,
   static: {
     label: '静态站点',
     markers: ['index.html'],
@@ -207,20 +228,31 @@ const STACKS = {
   },
 };
 
-/** 支持的自动生成栈；其它生态（Java/Ruby/PHP/Rust/.NET）只识别、不自动生成。 */
-const SUPPORTED_ECOSYSTEMS = new Set(['node', 'python', 'go']);
-
 /** 已选服务只按自己的根清单推断。子目录解析出的依赖不参与主栈判定。 */
 async function detectStack(dir, analysis) {
   const scores = [];
   for (const [id, stack] of Object.entries(STACKS)) {
     const hits = [];
     for (const marker of stack.markers) if (await exists(path.join(dir, marker))) hits.push(marker);
+    if (id === 'dotnet') {
+      const project = analysis.ecosystems.find((e) => e.id === id)?.manifests.find((m) => !m.file.includes('/'));
+      if (project) hits.push(project.file);
+    }
+    if (id === 'java' && !hits.length) {
+      const source = (await readdir(dir, { withFileTypes: true })).find((item) => item.isFile() && item.name.endsWith('.java'));
+      if (source) hits.push(source.name);
+    }
     if (id === 'python' && !hits.length) {
       const manifest = analysis.dependencies.python.manifests.find((item) => !item.includes('/'));
       if (manifest) hits.push(manifest);
     }
     if (hits.length) scores.push({ id, stack, source: `找到 ${hits.join('、')}`, score: hits.length });
+  }
+  // A front-end package.json alongside a server project often only builds assets.
+  const node = scores.find((entry) => entry.id === 'node');
+  if (node && scores.some((entry) => templates[entry.id])) {
+    const pkg = await readJson(path.join(dir, 'package.json')).catch(() => null);
+    if (!pkg?.scripts?.start && !pkg?.scripts?.serve) node.score = 0;
   }
   return scores.sort((a, b) => b.score - a.score)[0];
 }
@@ -275,22 +307,14 @@ export async function scanSource(sourceDir, { service } = {}) {
   const detected = !needsService && await detectStack(stackDir, analysis);
   if (needsService) {
     facts.stack = fact('multiple', '待选择服务');
+  } else if (hasDockerfile && (!detected || templates[detected.id])) {
+    facts.stack = fact('dockerfile', '按源码 Dockerfile 构建');
+    if (!detected && !analysis.ecosystems.length) notes.push('只找到 Dockerfile，没有识别出语言栈（会直接用你的 Dockerfile）');
   } else if (detected) {
     facts.stack = fact(detected.id, detected.source, 'high');
   } else {
-    const unsupported = analysis.ecosystems.filter((eco) => !SUPPORTED_ECOSYSTEMS.has(eco.id));
-    if (unsupported.length && hasDockerfile) {
-      facts.stack = fact('dockerfile', '检测到依赖清单，按源码 Dockerfile 构建');
-    } else if (unsupported.length) {
-      const labels = unsupported.map((eco) => `${eco.label}（${eco.manifests.map((m) => m.file).join('、')}）`).join('；');
-      notes.push(`检测到 ${labels}，但自动生成 Dockerfile 目前只支持 Node / Python / Go / 静态站点：请提供 Dockerfile，或用 --base 和 --start 指定构建方式`);
-      facts.stack = fact('unknown', `检测到不支持的生态：${unsupported.map((eco) => eco.label).join('、')}`, 'low');
-    } else {
-      notes.push(hasDockerfile
-        ? '只找到 Dockerfile，没有识别出语言栈（会直接用你的 Dockerfile）'
-        : '没识别出语言栈：没有 package.json / requirements.txt / go.mod / index.html');
-      facts.stack = fact(hasDockerfile ? 'dockerfile' : 'unknown', hasDockerfile ? '目录里有 Dockerfile' : '未识别', hasDockerfile ? 'high' : 'low');
-    }
+    notes.push('没识别出语言栈，请检查服务入口和依赖清单，或用 --base 和 --start 指定构建方式。');
+    facts.stack = fact('unknown', '未识别', 'low');
   }
 
   const stackId = facts.stack.value;
@@ -298,7 +322,11 @@ export async function scanSource(sourceDir, { service } = {}) {
   const inspected = stack ? await stack.inspect(stackDir, analysis, excludeDirs) : {};
 
   // ② 基础镜像
-  if (detected) {
+  const templateMeta = !hasDockerfile && templates[stackId] ? inspected : null;
+  if (templateMeta) {
+    notes.push(...(inspected.notes || []));
+    facts.baseImage = fact(inspected.baseImage, inspected.versionFrom || stack.label + ' 构建环境', 'medium');
+  } else if (stack) {
     const version = inspected.versionHint;
     facts.baseImage = version
       ? fact(stack.base(version), inspected.versionFrom || `${stack.label} 推断${version ? `（${version}）` : ''}`, 'medium')
@@ -316,9 +344,9 @@ export async function scanSource(sourceDir, { service } = {}) {
   // ③ 依赖安装 / 编译 / 启动 / 测试
   facts.installCommand = inspected.install ? fact(inspected.install, '锁文件/依赖声明', 'high') : fact(null, '未找到依赖声明', 'low');
   facts.buildCommand = inspected.build ? fact(inspected.build, inspected.buildFrom || '构建脚本', 'medium')
-    : (analysis.commands.build[0] ? fact(analysis.commands.build[0].value, analysis.commands.build[0].source, 'medium') : fact(null, '没有编译步骤', 'high'));
+    : (!templateMeta && analysis.commands.build[0] ? fact(analysis.commands.build[0].value, analysis.commands.build[0].source, 'medium') : fact(null, '没有编译步骤', 'high'));
   facts.startCommand = inspected.start ? fact(inspected.start, inspected.startFrom || '入口文件', 'medium')
-    : (analysis.commands.start[0] ? fact(analysis.commands.start[0].value, analysis.commands.start[0].source, 'medium') : fact(null, '未能推断启动命令', 'low'));
+    : (!templateMeta && analysis.commands.start[0] ? fact(analysis.commands.start[0].value, analysis.commands.start[0].source, 'medium') : fact(null, '未能推断启动命令', 'low'));
   facts.testCommand = inspected.test ? fact(inspected.test, inspected.testFrom || '测试目录', 'medium') : fact(null, '没有测试命令', 'low');
 
   // 使用已有 Dockerfile 时优先展示最终镜像命令，避免把推断的启动脚本当成实际命令。
@@ -333,6 +361,7 @@ export async function scanSource(sourceDir, { service } = {}) {
   // ⑤ 端口：Dockerfile EXPOSE > compose > 源码扫描（analysis.signals.ports 已按此顺序）
   const firstPort = analysis.signals.ports.find((item) => item.file === 'Dockerfile') || analysis.signals.ports[0];
   if (firstPort) facts.port = fact(firstPort.value, firstPort.source, firstPort.source.includes('EXPOSE') ? 'high' : 'medium');
+  else if (inspected.port) facts.port = fact(inspected.port, stack.label + ' 服务端口', 'medium');
   else if (inspected.static) facts.port = fact(80, 'nginx 默认', 'high');
   else facts.port = fact(8080, '常见默认值', 'low');
 
@@ -355,7 +384,7 @@ export async function scanSource(sourceDir, { service } = {}) {
 
   // ⑦b 语言：主栈 + 分析到的其它生态（多语言项目一并列出，可人工修改）
   const languageLabels = needsService ? ['待选择服务']
-    : [...new Set([stack?.label, ...analysis.ecosystems.map((eco) => eco.label)].filter(Boolean))];
+    : [...new Set([stack?.label || detected?.stack?.label, ...analysis.ecosystems.map((eco) => eco.label)].filter(Boolean))];
   if (!languageLabels.length) languageLabels.push(hasDockerfile ? '已有 Dockerfile' : '未知');
   const stackLabel = languageLabels.join(' + ');
 
@@ -403,6 +432,7 @@ export async function scanSource(sourceDir, { service } = {}) {
   return {
     sourceDir,
     stack: stackId,
+    templateMeta,
     stackLabel,
     languages: languageLabels,
     hasDockerfile,

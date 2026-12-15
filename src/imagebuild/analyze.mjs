@@ -113,7 +113,7 @@ export async function inventory(root, { excludeDirs = [] } = {}) {
         }
         if (entry.name.startsWith('.') && entry.name !== '.github' && entry.name !== '.gitlab') continue;
         await walk(full, depth + 1);
-      } else {
+      } else if (entry.isFile()) {
         files.push(full);
       }
     }
@@ -133,7 +133,7 @@ export async function inventory(root, { excludeDirs = [] } = {}) {
     if (language) byLanguage[language] = (byLanguage[language] || 0) + 1;
     const manifestKind = MANIFEST_KINDS.find((item) => item.file === base)
       || (/^requirements.*\.txt$/i.test(base) ? { file: base, ecosystem: 'python' } : null)
-      || (/\.(csproj|fsproj|vbproj|sln)$/i.test(base) ? { file: base, ecosystem: 'dotnet' } : null);
+      || (/\.(csproj|fsproj|vbproj|slnx?)$/i.test(base) ? { file: base, ecosystem: 'dotnet' } : null);
     if (manifestKind) { manifests.push({ file: rel, ecosystem: manifestKind.ecosystem, kind: base }); byKind.manifest += 1; continue; }
     if (/\.dockerignore$/i.test(base)) { byKind.config += 1; continue; }
     if (/^dockerfile(\..+)?$/i.test(base) || base === 'Containerfile') { byKind.docker += 1; continue; }
@@ -415,7 +415,7 @@ function parseMakefileNames(text) {
 /** 源码级信号：端口、健康路径、环境变量（跨语言）。 */
 async function scanSignals(root, sourceFiles) {
   const signals = { ports: [], health: [], envNames: new Set(), envFiles: [], envPort: null, scanned: 0, truncated: false };
-  const TEXT_EXT = /\.(mjs|cjs|js|jsx|ts|tsx|py|go|java|kt|rb|php|rs|cs|sh|bash)$/i;
+  const TEXT_EXT = /\.(mjs|cjs|js|jsx|ts|tsx|py|go|java|kt|rb|ru|php|rs|cs|fs|vb|sh|bash)$/i;
   const textFiles = sourceFiles.filter((file) => TEXT_EXT.test(file));
   const pick = textFiles.slice(0, MAX_SOURCE_SCAN);
   signals.scanned = pick.length;
@@ -427,7 +427,8 @@ async function scanSignals(root, sourceFiles) {
     if (!text) continue;
     const rel = relative(root, file);
     // 端口：PORT || N、PORT = N、.listen(N)、port: N、--port N
-    const portMatch = /(?:PORT\s*(?:\|\||=)\s*|\.listen\(\s*|port\s*[:=]\s*|--port\s+)(\d{2,5})\b/.exec(text);
+    const portMatch = /(?:PORT\s*(?:\|\||=)\s*|\.listen\(\s*|port\s*[:=]\s*|--port\s+)(\d{2,5})\b/.exec(text)
+      || /(?:InetSocketAddress\(\s*(?:["'][^"'\n]+["']\s*,\s*)?|TcpListener::bind\(\s*["'][^"'\n]+:|\.Run\(\s*"https?:\/\/[^"\n]+:)(\d{2,5})\b/.exec(text);
     if (portMatch) {
       const port = Number(portMatch[1]);
       if (port >= 80 && port <= 65535) signals.ports.push({ value: port, source: `${base} 里的端口`, file: rel });
@@ -439,7 +440,8 @@ async function scanSignals(root, sourceFiles) {
       if (candidate.length > 80 || /[$.{}()\[\]*+?]/.test(candidate)) continue;
       signals.health.push({ path: candidate, file: rel });
     }
-    // 环境变量：JS/Python/Go/Java 常见写法
+    // 只收集变量名，忽略默认值。
+    for (const m of text.matchAll(/(?:\bENV\.fetch\(|\bENV\[|\bgetenv\(|\$_ENV\[|\benv::var(?:_os)?\(|\bEnvironment\.GetEnvironmentVariable\()\s*['"]([A-Z][A-Z0-9_]{2,})['"]/g)) signals.envNames.add(m[1]);
     for (const m of text.matchAll(/process\.env\.([A-Z][A-Z0-9_]{2,})/g)) signals.envNames.add(m[1]);
     for (const m of text.matchAll(/process\.env\[\s*['"]([A-Z][A-Z0-9_]{2,})['"]\s*\]/g)) signals.envNames.add(m[1]);
     for (const m of text.matchAll(/import\.meta\.env\.([A-Z][A-Z0-9_]{2,})/g)) signals.envNames.add(m[1]);
@@ -519,7 +521,10 @@ async function detectEcosystems(root, inventoryResult) {
         packages = [...new Set(requires)];
         parsed = true;
       } else if (manifest.ecosystem === 'java') {
-        packages = [...text.matchAll(/<artifactId>([^<]+)<\/artifactId>/g)].map((m) => m[1]);
+        packages = manifest.kind === 'pom.xml'
+          ? [...text.matchAll(/<dependency\b[^>]*>([\s\S]*?)<\/dependency>/g)]
+            .map((m) => /<artifactId>\s*([^<]+?)\s*<\/artifactId>/.exec(m[1])?.[1]).filter(Boolean)
+          : [...text.matchAll(/\b(?:implementation|api|compileOnly|runtimeOnly|testImplementation)\s*\(?\s*['"]([^:'"]+:[^:'"]+)/g)].map((m) => m[1]);
         parsed = true;
       } else if (manifest.ecosystem === 'ruby') {
         packages = [...text.matchAll(/^\s*gem\s+['"]([^'"]+)['"]/gm)].map((m) => m[1]);
@@ -529,7 +534,18 @@ async function detectEcosystems(root, inventoryResult) {
         packages = [...Object.keys(data.require || {}), ...Object.keys(data['require-dev'] || {})];
         parsed = true;
       } else if (manifest.ecosystem === 'rust') {
-        packages = [...text.matchAll(/^([A-Za-z0-9_-]+)\s*=\s*/gm)].map((m) => m[1]).filter((name) => name !== 'package' && name !== 'version' && name !== 'edition');
+        let dependencies = false;
+        for (const raw of text.split(/\r?\n/)) {
+          const line = raw.trim();
+          if (line.startsWith('[')) {
+            const table = /^\[(?:.*\.)?(?:(?:dev|build)-)?dependencies(?:\.([\w-]+))?\]/.exec(line);
+            dependencies = Boolean(table && !table[1]);
+            if (table?.[1]) packages.push(table[1]);
+          } else if (dependencies) {
+            const name = /^["']?([\w-]+)["']?\s*=/.exec(line)?.[1];
+            if (name) packages.push(name);
+          }
+        }
         parsed = true;
       } else if (manifest.ecosystem === 'dotnet') {
         packages = [...text.matchAll(/PackageReference\s+Include="([^"]+)"/g)].map((m) => m[1]);

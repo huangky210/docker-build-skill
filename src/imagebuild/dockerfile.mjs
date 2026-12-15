@@ -1,3 +1,4 @@
+import { templates } from './templates.mjs';
 // 从计划生成 Dockerfile 与 .dockerignore。
 // 只在「用户没有 Dockerfile」或「明确要求重新生成」时使用。
 import path from 'node:path';
@@ -21,6 +22,7 @@ export function baseFamily(base) {
   const value = String(base || '').toLowerCase();
   if (/alpine|musl/.test(value)) return 'alpine';
   if (/(debian|bookworm|bullseye|buster|trixie|slim|ubuntu)/.test(value) || /(?:^|\/)(?:node|python|golang):[\d.]+$/.test(value)) return 'debian';
+  if (/(?:^|\/)(?:eclipse-temurin:\d+-(?:jdk|jre)|maven:[\d.]+-eclipse-temurin-\d+|gradle:[\d.]+-jdk\d+)$/.test(value)) return 'debian';
   return 'unknown';
 }
 
@@ -227,7 +229,9 @@ export function renderDockerfile(plan, { lockfiles = [] } = {}) {
   const label = String(v('stackLabel') || plan.stack).replace(/[\r\n]/g, ' ');
   const lines = ['# 由 docker-build 自动生成', `# 类型：${label}；如需完全自控，请在源码里放一个 Dockerfile 并重新扫描。`];
 
-  if (plan.stack === 'node') {
+  if (templates[plan.stack]) {
+    templates[plan.stack].render({ plan, meta: plan.templateMeta, lines, run, jsonCmd, systemSteps, family });
+  } else if (plan.stack === 'node') {
     nodeDockerfile(plan, lockfiles, family, lines);
   } else if (plan.stack === 'python') {
     pythonDockerfile(plan, family, lines);

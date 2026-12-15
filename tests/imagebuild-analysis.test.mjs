@@ -95,15 +95,16 @@ test('monorepo：根目录 Node + 子目录 Python 后端，两边都能识别',
   }
 });
 
-test('只含不支持的生态（Java）：明确说明「不支持自动生成」，而不是假装没识别到', async () => {
+test('Java 清单同时用于 Maven 自动构建和依赖分析', async () => {
   const root = await project({
     'pom.xml': '<project><dependencies><dependency><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>',
     'src/main/java/App.java': 'public class App { public static void main(String[] a) {} }',
   });
   try {
     const scan = await scanSource(root);
-    assert.equal(scan.stack, 'unknown');
-    assert.ok(scan.notes.some((note) => /Java/.test(note) && /只支持 Node \/ Python \/ Go \/ 静态站点/.test(note)), '要说明为什么不支持');
+    assert.equal(scan.stack, 'java');
+    assert.match(scan.facts.baseImage.value, /maven:/);
+    assert.match(scan.facts.buildCommand.value, /package/);
     assert.match(scan.facts.backendDeps.value, /Java/);
     assert.match(scan.facts.scanCoverage.value, /已扫描/);
     // 覆盖报告里 Java 被解析过（不是未解析）

@@ -10,7 +10,7 @@ node tests/acceptance/run.mjs --variants
 TC_REPORT=acceptance.json npm run test:images:all
 ```
 
-默认采用 Docker 服务端架构。确实具备目标平台运行能力时，可用 `TC_TEST_PLATFORM=linux/amd64` 或 `TC_TEST_PLATFORM=linux/arm64` 指定平台。`TC_REPORT` 每完成一例写入一次，包含镜像 ID、大小、测试阶段、退出码、测试输出尾部、tar 摘要和恢复后的 HTTP 结果。
+默认采用 Docker 服务端架构。确实具备目标平台运行能力时，可用 `TC_TEST_PLATFORM=linux/amd64` 或 `TC_TEST_PLATFORM=linux/arm64` 指定平台。`TC_REPORT` 每完成一例写入一次，包含生成标记、自动 Dockerfile 的 SHA-256、镜像 ID、大小、测试阶段、退出码、测试输出尾部、tar 摘要和恢复后的 HTTP 结果。
 
 | 场景 | 需要验证的行为 |
 | --- | --- |
@@ -21,12 +21,14 @@ TC_REPORT=acceptance.json npm run test:images:all
 | `static` | nginx 使用自定义端口 8193，运行配置和文件断言 |
 | `dockerfile`、`child-dockerfile` | 保留 dist，使用项目 Dockerfile 及专用忽略规则，覆盖 ENTRYPOINT 运行测试，含压缩包子服务 |
 | `monorepo` | 扫描多服务 tar.gz，未选择时列出候选，指定 api 后验证业务响应 |
-| `ruby`、`php`、`dotnet`、`java`、`rust` | 项目提供 Dockerfile，分别使用 Ruby、PHP、.NET SDK、JDK、Cargo 构建或检查真实源码，运行语言原生断言和 HTTP 服务 |
+| `ruby`、`php` | 分别通过 Bundler 安装本地 gem、Composer 生成 PSR-4 自动加载，在运行镜像执行测试 |
+| `java`、`maven` | 用 javac 或 Maven 编译真实 HTTP 服务，在 JDK 构建阶段执行断言，用 JRE 启动 |
+| `rust`、`dotnet` | Cargo 锁定构建并运行 cargo test，.NET SDK 发布并测试 DLL。分别启动 Debian 和 ASP.NET 运行镜像 |
 | `pnpm`、`yarn` | 使用项目声明的包管理器安装、编译、启动和执行 Node 测试 |
 | `flask` | 非默认实例名、端口 8216、Flask 测试客户端及恢复后的业务请求 |
 | `mixed` | Node 服务中安装 Python 和辅助依赖。验证 Node 产物与 Python 包版本 |
 
-核心十例使用 Node 22 Alpine、Python 3.12 slim、Go 1.22 Alpine 和 nginx Alpine。四个变体用例还需访问 npm、Alpine 和 PyPI。五个自带 Dockerfile 的语言用例从 Docker Official Images 的公共 ECR 仓库与 Microsoft Container Registry 获取镜像。各自的具体标签见 `fixtures.mjs`、`extended.mjs` 与自动模板。
+核心十例使用 Node 22 Alpine、Python 3.12 slim、Go 1.22 Alpine 和 nginx Alpine。四个变体用例还需访问 npm、Alpine 和 PyPI。六个扩展用例覆盖五种新增模板。样例不含 Dockerfile，仅指定端口及必要的测试命令，构建使用 Docker Official Images 的公共 ECR 仓库与 Microsoft Container Registry，Maven 还需下载构建插件。验收会核对语言、自动生成标记与测试阶段。各自的具体标签见 `fixtures.mjs`、`extended.mjs` 与自动模板。
 
 正向用例依次构建、HTTP 冒烟、容器测试、导出 tar、删除测试标签，独立计算 SHA-256 并比对报告。确认原标签不存在后再用 `docker load` 恢复，核对 ID 及平台，以 `--pull=never` 启动并校验 `GET /answer` 的 HTTP 200 和具体内容。测试仅删除当次随机标签、容器与临时文件，保留基础镜像和 Docker 缓存。同一引擎回载不能证明另一台机器可运行。
 

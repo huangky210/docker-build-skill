@@ -26,7 +26,14 @@ for (const name of expected) {
     assert.equal(r.smoke, 'HTTP 200');
     assert.equal(r.port, f.port);
     assert.equal(r.health, f.health);
-    assert.equal(r.testStage, r.stack === 'go' && !r.dockerfile ? 'build' : 'runtime');
+    assert.equal(r.testStage, ['go','java','dotnet','rust'].includes(r.stack) && !r.dockerfile ? 'build' : 'runtime');
+    assert.equal(r.generated, !r.dockerfile);
+    if (r.generated) assert.match(r.dockerfileSha256, /^[a-f0-9]{64}$/);
+    if (f.autoStack) {
+      assert.equal(r.stack, f.autoStack);
+      assert.equal(r.generated, true);
+      assert.equal(r.dockerfile, false);
+    }
     if (f.negative) {
       assert.equal(r.expectedFailure, 'test');
       assert.ok(r.testExit > 0 && !r.exported && r.preservedTag);
@@ -39,8 +46,8 @@ for (const name of expected) {
     const result = f.negative ? 'rejected as expected' : 'restored, HTTP 200';
     rows.push('| ' + [name, r.testStage, r.testExit, r.smoke, result, r.imageId.slice(7,19)].join(' | ') + ' |');
     // Exclude console output and request headers from annotations.
-    const { name: id, imageId, testStage, testExit, smoke, sha256, response, sameImage, expectedFailure, preservedTag, exported } = r;
-    results.push({ name: id, imageId, testStage, testExit, smoke, sha256, response, sameImage, expectedFailure, preservedTag, exported });
+    const { name: id, stack, generated, dockerfileSha256, imageId, testStage, testExit, smoke, sha256, response, sameImage, expectedFailure, preservedTag, exported } = r;
+    results.push({ name: id, stack, generated, dockerfileSha256, imageId, testStage, testExit, smoke, sha256, response, sameImage, expectedFailure, preservedTag, exported });
   } catch (error) {
     failed.push(name);
     rows.push('| ' + name + ' | — | — | — | failed | — |');

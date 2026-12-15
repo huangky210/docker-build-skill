@@ -92,7 +92,7 @@ function planPayload(plan) {
     stackLabel: plan.items.find((item) => item.key === 'stackLabel')?.value || plan.stack,
     languages: plan.languages || [],
     edited: plan.edited || [],
-    hasDockerfile: plan.hasDockerfile,
+    hasDockerfile: plan.hasDockerfile, testStage: plan.testStage,
     items: plan.items.map((item) => ({
       key: item.key, label: item.label, group: item.group, groupLabel: item.groupLabel,
       value: item.value, source: item.source,

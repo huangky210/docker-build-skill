@@ -25,6 +25,9 @@
 | `COPY failed: ... file does not exist` | 要 COPY 的文件不在上下文里 | 检查锁文件/依赖文件是否真的存在；是否被 `.dockerignore` 排除。已有 Dockerfile 时项目专用忽略文件优先，自动模板合并项目 `.dockerignore` |
 | `failed to compute cache key` | 上一阶段没有产出被 COPY 的路径 | 常见于没有依赖时 `node_modules` 不存在——生成的 Dockerfile 已用 `mkdir -p` 兜底 |
 | `npm ERR!` / `pip install` 报错 | 依赖装不上（网络、私有源、版本冲突） | 检查软件源和版本。不要把含凭据的配置复制进镜像。排查缓存时加 `--no-cache` |
+| `No executable Spring Boot jar` 或 `Multiple Spring Boot jars` | 未找到唯一的可执行 Boot 包 | 检查 Maven 的 repackage 或 Gradle 的 bootJar 产物。若使用自定义打包方式，核对 `--compile`、`--start` 和产物路径 |
+| Bundler 或 Composer 依赖安装失败 | 锁文件、编译库或 PHP 扩展不匹配 | 核对基础镜像版本、包管理器和本地路径依赖。检查项目是否需要额外系统包或扩展 |
+| Rust 或 .NET 的运行文件缺失 | 发布目录为空或入口推断有误 | 确认编译阶段的 `/out/` 里有程序或 DLL，最终镜像中对应路径为 `/app/` |
 | `no such image` | 基础镜像名错或拉不到 | 确认 `--base`，或需要登录镜像仓库 |
 | `apt-get` / `apk` 报找不到包 | 包名与基础镜像发行版不匹配 | 看 Dockerfile 里「无法自动翻译」注释；换同族 `--base`（apt 包配 bookworm/slim，apk 包配 alpine） |
 | `exec format error` | 平台不匹配 | 用 `--platform` 指定目标机架构 |
@@ -54,7 +57,10 @@
 
 ## 3. 测试失败（failedAt=test）
 
-保留失败退出码和断言，处理敏感信息后再展示日志。测试容器与冒烟容器分开，都会收到 `--runtime-env-file`。自动生成的 Go 模板使用 `test.stage=build`，其它测试通过运行镜像中的 `sh -c` 执行。没有 shell、测试源码或工具链时检查项目 Dockerfile 与测试方式。
+保留失败退出码和断言，处理敏感信息后再展示日志。测试容器与冒烟容器分开，都会收到 `--runtime-env-file`。
+
+- `test.stage=build` 适用于自动生成的 Go、Java、Rust、.NET 模板。若准备测试镜像失败，测试命令尚未执行。先检查 `--target build` 日志、依赖源和编译产物，再排查具体断言。
+- `test.stage=runtime` 适用于其余模板和项目自带的 Dockerfile。确认最终镜像具备 `sh`、测试文件和所需工具。详见[各栈构建规则](stacks.md)。
 
 ## 4. 确认与覆盖
 

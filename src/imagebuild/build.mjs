@@ -360,8 +360,8 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, skipSmoke 
     // ④ 跑测试（可选）
     if (testCommand) {
       log(`跑测试：${testCommand}`);
-      // 纯 Go 运行镜像只有产物。单测必须使用同一次构建的源码及 Go 工具链。
-      const builder = !plan.hasDockerfile && plan.stack === 'go';
+      // 编译型模板在 build 阶段保留源码和测试工具链。
+      const builder = plan.testStage === 'build';
       const testImage = builder ? `tc-test-build-${randomUUID()}:local` : imageId;
       const name = `tc-test-${randomUUID()}`;
       let testResult;
@@ -371,9 +371,9 @@ async function executeBuild({ plan, onLog = () => {}, envFile = null, skipSmoke 
           const built = await checkedRun(['build', '--platform', platform, ...(noCache ? ['--no-cache'] : []), '--target', 'build',
             '-f', staged.dockerfilePath, '-t', testImage, staged.context], 3600_000);
           if (built.code !== 0) {
-            step('运行测试', 'failed', '准备 Go 测试阶段失败');
+            step('运行测试', 'failed', '准备 build 测试阶段失败');
             return { ...report, ok: false, failedAt: 'test', test: { stage: 'build', code: built.code, tail: built.tail },
-              nextSteps: ['检查 Go 构建阶段和依赖，测试尚未执行'] };
+              nextSteps: ['检查 build 构建阶段和依赖，测试尚未执行'] };
           }
         }
         active.container = name;

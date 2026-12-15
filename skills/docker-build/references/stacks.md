@@ -12,8 +12,18 @@ tc build ./repo --service services/api --yes --port 9018 --health /health
 | 构建根的内容 | 采用的方式 |
 | --- | --- |
 | 已有 `Dockerfile` | 原样构建，保留该目录内的跨服务 `COPY` 输入 |
-| Node.js、Python、Go、静态站点 | 在临时目录生成对应模板 |
-| Java、.NET、PHP、Ruby、Rust 或未知栈 | 有 Dockerfile 时直接使用。缺少 Dockerfile 时需提供 `--base` 和 `--start`，并按需补全 `--install`、`--compile` |
+| 无 Dockerfile，识别到 Node.js、Python、Go、静态站点、Java、Ruby、PHP、Rust 或 .NET | 在临时目录中生成对应模板。检查 `blockers` 和 `notes`，补齐无法推断的命令 |
+| 无 Dockerfile 且无法识别技术栈 | 提供 `--base` 和 `--start`，按需补全 `--install`、`--compile`，或在源码目录提供 Dockerfile |
+
+## 选择测试命令
+
+冒烟和导出使用最终运行镜像。检测到测试命令或指定 `--test` 时，工具会启动独立容器，通过 `sh -c` 执行命令。确认报告里的 `test.stage`、`command` 和 `code`。
+
+| 构建方式 | 测试在哪里执行 |
+| --- | --- |
+| 自动 Go、Java、Rust、.NET 模板 | `build`。使用相同构建上下文和平台，以 `--target build` 准备带编译器、依赖和测试源码的临时镜像 |
+| 自动 Node.js、Python、Ruby、PHP、静态站点模板 | `runtime`。运行镜像需要包含测试命令及其依赖 |
+| 项目自有 Dockerfile | `runtime`。即使项目文件里有名为 `build` 的阶段，也使用最终镜像 |
 
 ## 项目自带 Dockerfile
 
@@ -60,6 +70,43 @@ tc build ./repo --service services/api --yes --port 9018 --health /health
 - 没有系统包且沿用默认编译和启动命令时，设置 `CGO_ENABLED=0` 与 `GOFLAGS=-tags=timetzdata`。运行阶段用 `FROM scratch`，复制服务程序和 CA 证书，以 `/app/server` 直接启动。
 - 需要系统包或设置了 `--compile`、`--start` 时，运行阶段改用 Alpine 或 Debian，安装 CA 证书、时区数据及适用的系统包。自定义编译仍须输出 `/app/server`。需要 CGO、动态库或其他运行文件时，应确认工具链与运行镜像兼容，必要时使用自有 Dockerfile。
 - 运行镜像用于冒烟。自动模板的 `go test ./...` 或 `--test` 命令在同一构建上下文的 `--target build` 镜像中执行，可访问 Go 工具链与测试源码。用 `test.stage` 核对测试阶段。
+
+## Java
+
+- 根据 `pom.xml`、`build.gradle`、`build.gradle.kts` 或根目录的 `.java` 文件选择模板。Maven 与 Gradle 清单并存时先用 Maven。有 `mvnw` 或 `gradlew` 时使用相应 Wrapper。未指定 Java 版本时默认 JDK 21。
+- 无构建工具的简单项目用 `javac` 将源码编译到 `classes/`。Maven 或 Gradle 项目默认从 `src/main/java/` 识别主类，编译后通过 classpath 启动。发现 Java 测试源码时为 Maven 或 Gradle 生成测试命令。
+- 检测到 Spring Boot 构建插件时，默认查找唯一包含 `BOOT-INF/classes/` 的 jar，运行 `java -jar app.jar`。核对 `server.port` 和实际监听地址。多个主类、聚合 POM、WAR 或自定义输出目录可能需要手工指定命令或提供 Dockerfile。
+
+若纯 Java 项目的 `Main` 可接收 `test` 参数并以退出码表示结果，可这样验证。
+
+```sh
+tc build ./java-api --dry-run --json
+tc build ./java-api --yes --port 8080 --health /health --test 'java -cp classes Main test'
+```
+
+## Ruby
+
+- 默认使用 Ruby 3.3 Alpine。非空的 Gemfile 使用 Bundler，发现 `Gemfile.lock` 时用冻结模式安装。先复制项目再装依赖，服务目录内的本地 path gem 也能参与安装。
+- 优先检查 Rails 的 `bin/rails` 或 Rails 应用配置，再检查 Rack 的 `config.ru`，最后尝试 `server.rb`、`app.rb` 和 `main.rb`。Rack 项目请核对 Puma 或 rackup 及服务器依赖。只有 `config.ru` 且未使用 Bundler 时会安装 rackup 和 WEBrick。
+- Rails、Rack 启动命令使用 `$PORT`。普通 Ruby 脚本需自行读取端口并监听容器外可访问的地址。原生扩展需要相应编译库，Rails 密钥、数据库与资产编译由项目配置。已有 RSpec 套件时可指定 `--test 'bundle exec rspec'`。
+
+## PHP
+
+- 默认使用 PHP 8.3 CLI Alpine。根据 `composer.lock`、依赖、自动加载规则和脚本判断是否需要 Composer。即使没有外部包，PSR-4 声明也会触发安装以生成 `vendor/autoload.php`。无安装需求的普通 PHP 脚本可直接运行。
+- 检查根目录和 `public/` 中的 `router.php`、`index.php`。优先选用公共目录和明确的路由文件，例如 `php -S 0.0.0.0:"$PORT" -t public`。缺少入口文件时可采用 Composer 的 `start` 脚本。清单里的 `build`、`test` 脚本分别用于编译和测试。
+- PHP 内置服务器只用于开发验证。应用依赖的 PHP 扩展需在底座或安装步骤中准备。部署到 PHP-FPM 及独立 Web 服务器时，请按目标架构提供 Dockerfile。
+
+## Rust
+
+- 读取 `Cargo.toml` 的 `[package]`、`[[bin]]`，检查 `src/main.rs` 和 `src/bin/`。用 `default-run` 或唯一的二进制入口确定启动程序。多入口时请选定程序，不能从库项目推断服务。
+- 默认执行 `cargo fetch`、`cargo build --release` 和 `cargo test`。存在 `Cargo.lock` 时加 `--locked`。运行阶段只接收 `/out/` 内的产物，启动路径为 `/app/<程序名>`。
+- 多入口项目可用 `--compile 'cargo build --release --bin api' --start /app/api`。模板收集 `target/release/` 顶层的可执行文件。自定义目标路径、动态库和资源文件需自行放进 `/out/` 或通过自有 Dockerfile 处理。
+
+## .NET
+
+- 从 `.csproj`、`.fsproj`、`.vbproj` 中查找可运行的 Web 或 Exe 项目，排除测试项目。检查项目文件或 `Directory.Build.props` 中的目标框架，支持常见跨平台 `net6.0` 及以上目标。多个可识别框架默认选最高版本。
+- 自动执行 `dotnet restore` 与 Release 模式的 `dotnet publish`，将 `/out/` 发布产物复制到运行镜像的 `/app/`。按 `AssemblyName` 或项目名启动 DLL，Web 服务通过 `ASPNETCORE_URLS` 配置端口。检测到的测试项目使用 `dotnet test`。
+- 多个可运行项目、动态 MSBuild 属性或平台专用依赖需要核对 SDK 和运行时。若需指定项目，可用 `--compile 'dotnet publish ./Api.csproj -c Release -o /out' --start 'dotnet Api.dll'`。在编译阶段测试发布产物时，使用 `/out/Api.dll`。
 
 ## 静态站点
 

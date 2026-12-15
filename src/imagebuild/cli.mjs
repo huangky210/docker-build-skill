@@ -249,7 +249,7 @@ export async function cmdBuild({ input, options = {}, io = {} }) {
     }
     signal.throwIfAborted();
     if (!scan.needsService && scan.stack === 'unknown' && !scan.hasDockerfile) {
-      write(paint(C.amber, '⚠ 没识别出语言栈（没有 package.json / requirements.txt / go.mod / index.html）'));
+      write(paint(C.amber, '⚠ 没有识别出可构建的项目清单或服务入口'));
       write(paint(C.dim, '  可以继续，但需要用 --base 和 --start 明确指定基础镜像与启动命令'));
     }
 
@@ -279,7 +279,7 @@ export async function cmdBuild({ input, options = {}, io = {} }) {
           stack: plan.stack,
           stackLabel: plan.items.find((item) => item.key === 'stackLabel')?.value,
           languages: plan.languages || [],
-          hasDockerfile: plan.hasDockerfile,
+          hasDockerfile: plan.hasDockerfile, testStage: plan.testStage,
           edited: plan.edited || [],
           items: plan.items.map((item) => ({
             key: item.key, label: item.label, group: item.group, groupLabel: item.groupLabel,
@@ -470,7 +470,7 @@ export async function cmdBuild({ input, options = {}, io = {} }) {
         ok: report.ok,
         failedAt: report.failedAt || null,
         image: report.tag, ...choices,
-        stack: plan.stack, port: report.port, ignoredOverrides: plan.ignoredOverrides,
+        stack: plan.stack, testStage: plan.testStage, port: report.port, ignoredOverrides: plan.ignoredOverrides,
         totalMs: report.totalMs, buildMs: report.buildMs, notes: report.notes,
         export: report.export,
         cleanup: report.cleanup,

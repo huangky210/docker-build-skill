@@ -72,6 +72,14 @@ async function verify(name, data) {
     const plan = await runCli([...common,'--dry-run']);
     assert.equal(plan.needsService,false);
     assert.equal(plan.executable,true,JSON.stringify(plan.blockers));
+    if (data.autoStack) {
+      assert.equal(plan.stack, data.autoStack);
+      assert.equal(plan.hasDockerfile, false);
+      assert.ok(!Object.keys(files).some((file) => /(^|\/)Dockerfile$/i.test(file)));
+      for (const key of ['baseImage', 'startCommand', 'testCommand']) {
+        assert.ok(plan.items.find((i) => i.key === key).value, name + ': ' + key);
+      }
+    }
     if (data.language) assert.ok(plan.languages.includes(data.language), JSON.stringify(plan.languages));
     if (data.archive) assert.equal(plan.service, 'api');
     assert.equal(plan.hasDockerfile,Boolean(files[(data.archive ? 'api/' : '')+'Dockerfile']));
@@ -81,9 +89,13 @@ async function verify(name, data) {
     assert.equal(result.smoke?.ok,true);
     assert.equal(result.smoke.target,health);
     assert.match(result.smoke.detail,/HTTP 200/);
-    assert.equal(result.test?.stage, plan.stack === 'go' && !plan.hasDockerfile ? 'build' : 'runtime');
+    const stage = !plan.hasDockerfile && ['go','java','dotnet','rust'].includes(plan.stack) ? 'build' : 'runtime';
+    assert.equal(plan.testStage, stage);
+    assert.equal(result.test?.stage, stage);
+    if (!plan.hasDockerfile) assert.match(result.dockerfile, /^FROM /m);
+    const dockerfileSha256 = result.dockerfile && createHash('sha256').update(result.dockerfile).digest('hex');
     const record = { name, platform, baseImage: plan.items.find((item) => item.key === 'baseImage').value,
-      stack: plan.stack, languages: plan.languages, dockerfile: plan.hasDockerfile, service: plan.service,
+      stack: plan.stack, generated: Boolean(result.dockerfile), dockerfileSha256, languages: plan.languages, dockerfile: plan.hasDockerfile, service: plan.service,
       imageId: result.imageId, sizeBytes: result.sizeBytes, port, health, smoke: result.smoke.detail,
       testStage: result.test.stage, command: result.test.command, testExit: result.test.code,
       testOutput: result.test.tail.trim().slice(-400) };

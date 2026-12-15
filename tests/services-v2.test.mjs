@@ -153,14 +153,14 @@ test('使用自有 Dockerfile 的其他生态保留清单识别到的语言', as
 });
 
 test('未知栈可手工给出完整构建方式，缺少基础镜像或启动命令仍阻断', async (t) => {
-  const dir = await project(t, { 'pom.xml': '<project/>' });
+  const dir = await project(t, { 'custom.build': 'demo' });
   const scan = await scanSource(dir);
-  const overrides = { baseImage: 'eclipse-temurin:21', startCommand: 'java -jar app.jar' };
+  const overrides = { baseImage: 'vendor-runtime:21', startCommand: 'java -jar app.jar' };
   assert.deepEqual(validatePlan(buildPlan({ scan }), { allowMissing: true }), []);
   const manual = buildPlan({ scan, overrides });
   assert.equal(manual.stack, 'unknown');
   assert.deepEqual(validatePlan(manual), []);
-  assert.match(renderDockerfile(manual), /FROM eclipse-temurin:21[\s\S]*CMD .*java -jar app\.jar/);
+  assert.match(renderDockerfile(manual), /FROM vendor-runtime:21[\s\S]*CMD .*java -jar app\.jar/);
   const custom = buildPlan({ scan, overrides: { ...overrides, systemPackages: 'ffmpeg' } });
   assert.deepEqual(custom.ignoredOverrides, ['systemPackages']);
   assert.match(custom.notes.join(), /无法推断基础镜像的系统包管理器/);

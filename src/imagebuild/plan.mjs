@@ -1,3 +1,4 @@
+import { templates } from './templates.mjs';
 // 打镜像前需要确认的「环境事实」清单——这是这套工具要回答的核心问题：
 // 给一个代码目录，究竟还需要用户提供/确认哪些东西，才能建出能跑的镜像。
 //
@@ -152,6 +153,7 @@ export function buildPlan({ scan, overrides = {}, sourceLabel }) {
     const current = fields[def.key] || { value: null, source: '未提供', confidence: 'low' };
     const effect = effectOf(def.key, scan, edited, fields.baseImage?.value);
     let required = def.required || (def.key === 'installCommand' && scan.needsInstall);
+    if (def.key === 'buildCommand' && scan.templateMeta?.needsBuild) required = true;
     if (def.key === 'startCommand' && scan.stack === 'static') required = false;
     if (effect === 'ignored' || scan.needsService) required = false;
     // 列表型字段（环境变量、依赖清单）：空数组等于「没有」，不该算需确认
@@ -204,6 +206,8 @@ export function buildPlan({ scan, overrides = {}, sourceLabel }) {
     needsService: Boolean(scan.needsService),
     excludeDirs: scan.excludeDirs || [],
     stack: scan.stack,
+    templateMeta: scan.templateMeta,
+    testStage: scan.hasDockerfile ? 'runtime' : scan.stack === 'go' ? 'build' : templates[scan.stack]?.testStage || 'runtime',
     hasDockerfile: scan.hasDockerfile,
     ignoredOverrides,
     items,
@@ -233,6 +237,9 @@ export function buildPlan({ scan, overrides = {}, sourceLabel }) {
     blockers: items.filter((item) => item.status === 'missing'),
     value(key) { const found = items.find((item) => item.key === key); return found ? found.value : null; },
   };
+  if (plan.testStage === 'build' && plan.value('testCommand')) {
+    notes.push('容器测试使用 build 阶段的工具链和源码，启动探活和导出使用最终运行镜像。');
+  }
   if (!plan.hasDockerfile && !plan.needsService && plan.value('baseImage')) {
     const skipped = systemPackageNote(plan);
     if (skipped) notes.push(skipped);

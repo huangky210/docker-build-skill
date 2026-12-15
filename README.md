@@ -9,12 +9,22 @@
 
 ## 支持范围
 
+工具优先使用所选服务目录里的 `Dockerfile`。没有该文件时，可以为以下九种技术栈生成模板。构建前用 `--dry-run --json` 核对入口、编译产物和端口。详见[各栈构建规则](skills/docker-build/references/stacks.md)。
+
 | 输入 | 实际行为 |
 | --- | --- |
-| Node.js、Python、Go、静态站点 | 自动生成 Dockerfile。识别 Node 包管理器、Python 清单及 FastAPI 端口。Go 的单测运行在带工具链的 build 阶段，冒烟使用最终镜像 |
-| 项目自有 Dockerfile | 优先采用选中服务的 Dockerfile，保留 `dist` 等构建输入，使用项目忽略规则。Java、Ruby、PHP、Rust、.NET 的验收走这条路径 |
+| 项目自有 Dockerfile | 按项目原文件构建，保留 `dist` 等构建输入和项目忽略规则。检查 `ignoredOverrides` 以确认哪些参数不会生效 |
+| Node.js、Python、静态站点 | 识别 Node 包管理器、Python 清单和常见 Web 入口，静态站点由 nginx 提供服务 |
+| Go | 读取 `go.mod`，默认编译为 `/app/server` |
+| Java | 支持纯 `javac`、Maven、Gradle 与常见 Spring Boot 项目。核对主类和可执行 jar |
+| Rust | Cargo 发布构建。按单一二进制入口或 `default-run` 选择程序 |
+| .NET | 为可识别目标框架的 Web 或 Exe 项目执行 restore 和 publish，按程序集名称启动 |
+| Ruby | 按 Gemfile 使用 Bundler，识别 Rails、Rack 及常见 Ruby 服务脚本 |
+| PHP | 按需安装 Composer 依赖，识别 `public/`、`index.php` 和 `router.php`。内置服务器用于开发验证 |
 | 多服务仓库 | 在候选目录中选一个，每次构建一个镜像。共享根依赖的项目应在共同根提供 Dockerfile |
 | 未提供可用模板的其它项目 | 补上自有 Dockerfile，或明确提供 `--base`、`--start` 和需要的安装、编译命令 |
+
+冒烟使用最终运行镜像。有测试命令时，自动生成的 Go、Java、Rust、.NET 模板用 `--target build` 准备带编译器和源码的测试镜像。其余模板和项目自有 Dockerfile 用运行镜像测试。报告中的 `test.stage` 分别为 `build` 或 `runtime`。
 
 **升级注意**　之前只用 `--json` 自动执行的脚本需要加 `--yes`。只查看计划使用 `--dry-run --json`。同时识别到多个服务时，先选 `--service`。
 
@@ -131,18 +141,29 @@ node bin/toolchain.mjs build examples/hello-api --dry-run --json
 node bin/toolchain.mjs build examples/hello-api --yes --platform linux/arm64 --tag hello-api:test
 ```
 
+下面以有多个可执行文件的 Cargo 项目为例。先确认扫描给出的候选名称。如果项目没有指定 `default-run`，可在计划中选择 `api`。这里假设项目包含 `Cargo.lock`，服务监听 8080 并提供 `/health`。
+
+```sh
+node bin/toolchain.mjs build ./rust-service --dry-run --json
+node bin/toolchain.mjs build ./rust-service --yes --tag rust-service:local \
+  --compile 'cargo build --release --locked --bin api' --start /app/api \
+  --port 8080 --health /health --test 'cargo test --locked'
+```
+
 ## 测试与审计
 
 ```sh
 npm test
 npm run test:images
+node tests/acceptance/run.mjs --extended
 TC_REPORT=acceptance.json npm run test:images:all
 node scripts/audit-skill.mjs
 ```
 
 - `npm test` 运行回归套件。Docker 不可用时部分用例会跳过。审计会检查本机的安装内容，使用隔离目录的做法见[交付说明](docs/DOCKER-BUILD-SKILL.md)。
 - `test:images` 和 `test:images:all` 强制使用真实 Docker，逐个验证容器测试、导出、删除标签、回载、镜像 ID、架构和业务接口。另有一例故意让 Go 测试失败，确认不会交付。详见[验收说明](tests/acceptance/README.md)。
-- GitHub Actions 在 Ubuntu 上运行回归和审计。推送到 main 或手动触发时，在原生 `linux/amd64` 上验收全部 19 个场景。PR 运行核心 10 例。结果见运行摘要、Annotations 和 `docker-acceptance` 归档。Ubuntu、macOS、Windows 另跑安装和可移植性测试。
+- 全量验收设计为 20 个场景，含核心 10 例、扩展 6 例和变体 4 例。`--extended` 用没有 Dockerfile 的样例验证五种新增模板。Java 分别走纯 `javac` 和 Maven，其余四例为 Ruby、PHP、Rust 和 .NET。
+- GitHub Actions 在 Ubuntu 上运行回归和审计。推送到 `main`、`ci/verify-docker-*` 或手动触发时，在原生 `linux/amd64` 上执行全量验收。PR 运行核心 10 例。结果见运行摘要、Annotations 和 `docker-acceptance` 归档。Ubuntu、macOS、Windows 另跑安装和可移植性测试。
 
 ## 仓库结构
 
@@ -161,7 +182,7 @@ LICENSE                  MIT 许可证
 
 ## 已知边界（摘要）
 
-- 自动生成 Dockerfile 只覆盖 Node / Python / Go / 静态站点；其它生态可检测并提示手工配置（可用已有 Dockerfile 或 `--base`/`--start`）。
+- 九种模板按常见项目布局推断。多个主类、复杂工作区、动态构建配置或非标准发布目录可能需要 `--compile` 和 `--start`。项目需要额外运行文件、特殊系统库或生产级服务器时，可提供自有 Dockerfile。
 - 跨发行版系统包只翻译常见包名（apt↔apk），其余写入 Dockerfile 注释；小众包请换同族 `--base` 或自带 Dockerfile。
 - 不支持 compose/K8s 多服务编排；测试步骤不等同完整 CI；Web 为单机工具（无鉴权、任务表在内存、上传 2 小时过期）。
 - 扫描是静态启发式（不执行代码）；未解析项会在 `coverage`/`notes` 里列出，可覆盖项以计划返回的效果标记为准。

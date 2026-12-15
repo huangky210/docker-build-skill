@@ -10,7 +10,8 @@
 | 跨平台启动器模板 | `bin/tc-launcher.mjs` | 安装后生成 `<技能目录>/bin/tc`（Node，macOS/Linux）与 `bin/tc.cmd`（Windows） |
 | 安装器 | `bin/install-skill.mjs` | 把技能装到 `~/.claude/skills`、`~/.codex/skills`、`~/.gemini/skills`、`~/.agents/skills`；支持 `--host`、`--remove`（`--skill docker-build` 兼容写法） |
 | CLI | `bin/toolchain.mjs` → `src/imagebuild/cli.mjs` | `tc build`（交互式/非交互式）、`tc build-serve`（Web） |
-| 扫描/规划/构建 | `src/imagebuild/{analyze,scan,plan,python,dockerfile,build,cli,web}.mjs` | 项目盘点 → 计划 → Dockerfile → 构建 → 冒烟 → 测试 |
+| 扫描/规划/构建 | `src/imagebuild/{analyze,scan,plan,dockerfile,build,cli,web}.mjs` | 项目盘点 → 计划 → Dockerfile → 构建 → 冒烟 → 测试 |
+| 技术栈模板 | `src/imagebuild/{templates,java,compiled,interpreted,python,dockerfile}.mjs` | 识别入口、选择工具链、生成构建步骤与运行命令 |
 | 审计与测试 | `scripts/audit-skill.mjs`、`tests/imagebuild*.test.mjs`、`tests/build-web.test.mjs`、`tests/skill-packaging.test.mjs`、`tests/skill-portability.test.mjs` | 交付前自检 |
 | 示例 | `examples/hello-api` | 最小 Node 示例，用于验证扫描/构建 |
 | 宿主适配说明 | [HOSTS.md](HOSTS.md) | 四个宿主的目录、差异、验证步骤 |
@@ -97,7 +98,7 @@ tc build ./repo --service api --platform linux/arm64 --health /health \
 
 - `failedAt=build` 时核对自有 Dockerfile、构建根、忽略规则与依赖命令。自动模板在临时目录生成，不改项目文件。
 - `failedAt=smoke` 时检查监听地址、端口、健康路径、运行时变量和容器退出信息。`--skip-smoke` 只在明确要求时使用。
-- `failedAt=test` 时按 `test.stage` 确认环境。自动 Go 模板在 build 阶段测试，其它测试通常需要运行镜像内的 `sh`。缺少测试命令时会记录跳过。
+- `failedAt=test` 时按 `test.stage` 确认环境。自动 Go、Java、Rust、.NET 模板使用 `--target build` 的临时镜像测试。其余模板及自有 Dockerfile 使用最终运行镜像。两种测试均需要 `sh`。缺少测试命令时会记录跳过。
 - `failedAt=export` 时保留本地镜像与上次成功导出的文件。检查父目录、写入权限和磁盘空间。成功时核对 `export.sha256`。同时传 `--rm` 时仅在导出成功后移除本地标签，`failedAt=cleanup` 时应单独核对标签状态。
 - Ctrl+C 中断构建后检查清理结果。详见[故障手册](../skills/docker-build/references/failure-playbook.md)。
 
@@ -125,7 +126,9 @@ tc build ./repo --service api --platform linux/arm64 --health /health \
 
 ## 7. 已知边界
 
-- 自动模板覆盖 Node.js、Python、Go、静态站点。Java、Ruby、PHP、Rust 和 .NET 通过项目自有 Dockerfile 或手工参数构建。详见[模板规则](../skills/docker-build/references/stacks.md)。
+- 优先使用选中服务自有的 Dockerfile。没有该文件时，支持 Node.js、Python、Go、静态站点、Java、Ruby、PHP、Rust 和 .NET 九种自动模板。详见[模板规则](../skills/docker-build/references/stacks.md)。
+- Java 需要可确定的主类和产物，支持纯 javac、Maven、Gradle 与常见 Spring Boot 布局。Rust 需确定 Cargo 二进制入口，.NET 需检查可运行项目和目标框架。两者自定义编译时应将运行产物放入 `/out/`。
+- Ruby 的 Bundler 和 PHP 的 Composer 依赖可能需要额外系统库、扩展或私有源。请核对实际服务入口和监听端口。PHP 内置服务器仅用于开发验证。
 - 每次构建一个服务。涉及共享工作区依赖时请在共同根提供 Dockerfile。没有 Compose 或 Kubernetes 编排。
 - 只对可信源码和压缩包执行构建。临时上下文排除指定 env 文件、链接别名及常见 env 命名，另存副本、其它配置文件和程序自行输出的日志仍需检查。
 - Web 仅供本机单人使用。上传限 512 MiB，未结束的失败任务上传包约两小时后过期。服务重启后任务记录消失。
@@ -144,6 +147,14 @@ tc build ./repo --service api --platform linux/arm64 --health /health \
 ```
 
 运行 `npm test` 检查回归，运行 `npm run test:images:all` 执行[真实镜像验收](../tests/acceptance/README.md)。离线或 Docker 不可用时，不能用扫描通过代替实际镜像验收。隔离安装审计只核对目录、启动器和协议，不代表已在四款客户端中逐一触发。
+
+全量计划包含 20 个场景。核心 10 例覆盖基础模板、多服务、自有 Dockerfile 与预期测试失败，4 个变体验证 pnpm、Yarn、Flask 和混合依赖。扩展 6 例使用无 Dockerfile 的代码，分别验证纯 javac、Maven、Ruby、PHP、Rust 和 .NET。可从仓库根目录单独执行扩展组。
+
+```sh
+TC_REPORT=extended.json node tests/acceptance/run.mjs --extended
+```
+
+检查报告中的测试阶段和退出码。正向场景还需核对导出摘要、回载后的镜像 ID 与平台，以及服务接口返回的业务结果。测试范围以本次实际运行的场景和架构为准。
 
 ## 9. GitHub Actions 验收
 
