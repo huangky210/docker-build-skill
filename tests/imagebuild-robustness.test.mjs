@@ -103,6 +103,11 @@ test('容器启动后立即退出：诊断为「启动后退出（退出码 N）
     'src/server.mjs': `console.error('booting');
       console.error('Error: boom: config file missing');
       for (let i = 0; i < 120; i++) console.error('  from server.rb:' + i);
+      console.error('npm notice');
+      console.error('npm notice New major version of npm available! 10.9.9 -> 12.2.3');
+      console.error('npm notice Changelog: https://example.invalid/changelog');
+      console.error('npm notice To update run: npm install -g npm@12.2.3');
+      console.error('npm notice');
       process.exit(7);`,
   };
   const root = await project(app);
@@ -118,6 +123,7 @@ test('容器启动后立即退出：诊断为「启动后退出（退出码 N）
     assert.ok(report.nextSteps.some((step) => /--start|--env-file/.test(step)));
     assert.match(report.containerLogTail || '', /boom: config file missing/, '保留长调用栈之前的异常');
     assert.match(report.containerLogTail, /from server\.rb:119/);
+    assert.doesNotMatch(report.containerLogTail, /npm notice/);
     assert.ok(report.containerLogTail.split('\n').length <= 10);
   } finally {
     await new Promise((resolve) => execFile('docker', ['rmi', '-f', tag], { timeout: 60000 }, () => resolve()));

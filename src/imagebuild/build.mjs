@@ -23,6 +23,13 @@ function freePort() {
 // Keep the error line and the end of the log within the CLI/Web ten-line limit.
 function smokeLogExcerpt(text) {
   const lines = text.split('\n').filter((line) => line.trim());
+  // npm may append an update notice after the application's final stack frame.
+  // Discard that trailer only when there is actual application output before it.
+  let end = lines.length;
+  while (end && /^npm notice(?:\s|$)/.test(lines[end - 1])) end--;
+  if (end && lines.slice(end).some((line) => /new .*version of npm available/i.test(line))) {
+    lines.length = end;
+  }
   if (lines.length <= 10) return lines.join('\n');
   const last = lines.length - 9;
   const error = lines.findIndex((line) => /\b(?:error|fatal|exception|panic)\b|\b[\w:]{1,120}(?:Error|Exception|NotFound)\b/i.test(line));
